@@ -26,3 +26,12 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+
+# v2.0：学校真实数据绝不入库（名单、得分表、成绩表、运行数据、发行包）
+*.csv
+*.xlsx
+*.xls
+!tests/fixtures/**
+/成品/
+*.zip
+tests/real_files.rs

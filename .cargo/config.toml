@@ -3,3 +3,10 @@
 # 而 mingw 默认每次写入当前时间 → 段 0 哈希每次都变。
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "link-arg=-Wl,--no-insert-timestamp"]
+
+# Linux 静态版（musl）：在 Windows 上直接用 Rust 自带的 rust-lld 链接，不需要 gcc / zig。
+#   rustup target add x86_64-unknown-linux-musl
+#   cargo build --release --target x86_64-unknown-linux-musl
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]

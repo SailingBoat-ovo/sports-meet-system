@@ -1,158 +1,107 @@
-# 同和中学校运会积分系统
+# 校运会积分系统 v2.0（源码）
 
-> 用 Rust 写的单文件校运会积分系统：**无需数据库、无需安装、无需联网**，编译出一个可执行文件即可运行。
+> **改版说明**：本仓库 fork 自 [boy106/sports-meet-system](https://github.com/boy106/sports-meet-system)（同和中学 2026届二班 制作），
+> 在其开源版 v1.9.10 基础上改为通用版 v2.0。原作者署名与 MIT 许可保留不变，改动见 [`更新说明_v2.0.txt`](更新说明_v2.0.txt)。
+> 主要变化：适用任何学校（首次设置学校名与年级）、拖入即导入、秒表记法计时、固定比例实时大屏、English display、移除授权 / 联网 AI / 在线更新代码（完全离线）。
 >
-> 本仓库是**开源版**（基于 v1.9.12）：不内置任何 AI 密钥，授权与完整性门禁已关闭，自己编译出来就能直接用。
+> *A generic, fully offline school sports-meet scoring system (Rust backend + single-page UI). Fork of boy106/sports-meet-system. Click **EN** in the top bar for English.*
 
-## 能做什么
+Rust 单文件后端 + 内嵌单页前端（`web/index.html` 通过 `include_str!` 编进 exe）。
+**完全离线**：不联网、无授权、无数据库，数据存为 `data/sports_meet.json`。
 
-- **项目管理**：内置 26 个比赛项目与校纪录（100 米 11.94 秒等），可自行增删改
-- **报名管理**：Excel 报名表导入、先导名单再选项目、搜索与按项目筛选
-- **成绩录入**：逐条快速录入，回车自动跳下一条；时间成绩支持 `12"34`、`1'23"45`、`12秒5`、`1:23.45` 等写法
-- **成绩公布表导入**：把学校下发的 xlsx 直接导入，自动匹配项目/班级/姓名并补报名
-- **AI 整表录入**：把纸质记录、照片转写、聊天记录交给 AI 整理成四列表格，粘贴后预览匹配再导入
-- **AI 助手**：浏览器直连 Agnes 国内站，可帮忙整理成绩、填表；密钥由使用者自己配置
-- **团体总分表**：按学校《得分表》最后一页的版式汇总「项目 × 班级」，一键导出 xlsx
-- **数据安全**：本地 JSON 存储、操作可撤销、可选口令与数据加密
+## 功能一览
 
-## 快速开始
+| 功能 | 说明 |
+|---|---|
+| 拖入导入 | 把 xlsx / csv 拖进浏览器任何位置 → `POST /api/import/auto` 自动识别「成绩表 / 报名表 / 学生名单」→ 预览（`dry_run`）→ 确认写入 |
+| 学校成绩公布表 | 一本多 sheet、一个 sheet 上下多块（`组别：/项目：` 抬头）都能解析；重复行合并并报告 `duplicates`；性别校验 |
+| 报名状态 | 学生列表带 `events`，前端筛选已报名 / 未报名、导出 CSV；导入结果带 `students_registered / students_unregistered` |
+| 自动计分 | 导入成绩、`/api/results/bulk` 保存后自动 `compute`；`POST /api/compute/all` 一键重算 |
+| 成绩公布表 | `GET /api/publish`（JSON，用于预览 / PNG / 打印）、`GET /api/export/publish`（xlsx，A4 版式） |
+| PNG / 打印 | 前端 canvas 本地绘制 PNG；打印走 `#print-area` + `window.print()`（Windows 打印服务） |
+| 团体总分表 | `GET /api/summary/total`、`/api/export/total_table`（项目 × 班级矩阵） |
+| 局域网共享 | `--lan` 或 config `"lan": true` 监听 0.0.0.0；`/api/meta` 返回 `lan_urls` |
+| 首次设置 / 12 年级 | 新库 `setup_done=false`，前端弹出设置（学校名称 + 多选年级）→ `POST /api/setup`；年级写法由 `core::grade::normalize` 归一（八年级→初二、高中一年级→高一、小学三年级→三年级）；旧数据文件视为已设置 |
+| 年级选项卡 / 批量删除 | 成绩录入页按年级分页；`POST /api/results/remove {event_id, student_ids, teams}` 退报并删成绩，一步撤销 |
+| 使用教程 | 前端 `#help` 页（F1），含局域网部署、防火墙、Linux、备份、FAQ |
+| 实时大屏 | 固定比例舞台（16:9 / 16:10 / 4:3 / 21:9 / 9:16），离屏测量 → 按栏装箱 → 自动翻页或缩小字号；显示内容可选，设置存浏览器 |
+| 英文显示 | `web/i18n_en.js`（同样内嵌）：顶栏 EN / 中 切换或 `?lang=en`；MutationObserver 翻译屏幕文字与 placeholder/title，词典 + 数据规则（年级、班级、项目名）+ 带 `{s}` 的句式；数据、导出、打印保持中文 |
 
-### 1. 编译
+计分口径（与学校《得分表》一致）：7-5-4-3-2-1；集体项目 ×2；破纪录 +7（显示 `7+7`）；并列同分顺延；按年级、按性别分开排名。
 
-需要 Rust 1.70+。
+## 构建
 
-```bash
-git clone <你的仓库地址>
-cd sports-meet-system
+> **改 bat 注意**：`dist/windows/*.bat`、`installer/*.bat` 必须是 **GBK 编码 + CRLF 换行**，第二行 `chcp 936 >nul`。
+> 存成 UTF-8 或 LF 时 cmd 会把中文注释当命令执行，双击「闪退」。`tests/dist_files.rs` 会检查这一点。
+
+```powershell
+# Windows（stable-x86_64-pc-windows-gnu 或 msvc 均可）
 cargo build --release
-```
-
-产物在 `target/release/sports-meet`（Windows 为 `.exe`）。
-
-交叉编译 Windows 版：
-
-```bash
-rustup target add x86_64-pc-windows-gnu
-cargo build --release --target x86_64-pc-windows-gnu
-```
-
-### 2. 运行
-
-```bash
-./target/release/sports-meet --dir ./data --port 8765
-```
-
-然后浏览器打开 **http://127.0.0.1:8765**。
-
-`--dir` 指定数据目录（首次运行会自动生成 `sports_meet.json`，含 26 个项目与校纪录）；`--port` 默认 8765。更多参数用 `--help` 查看。
-
-停止服务按 `Ctrl+C`。
-
-### 3. 升级
-
-替换可执行文件即可，`data/` 目录原样保留，数据结构不变。程序也内置了**自动更新检查**，详见下方「自动更新」。
-
-## 自动更新（基于 GitHub Releases）
-
-程序内置**更新检查**，版本源为仓库的 [GitHub Releases](https://github.com/boy106/sports-meet-system/releases)。**离线完全不影响使用**——联网失败时静默跳过，绝不阻断任何本机功能。
-
-### 使用者：怎么检查 / 下载更新
-
-- **手动检查**：打开「关于本系统」弹窗 → 点「检查更新」按钮，显示是否有新版、更新说明与下载链接。
-- **自动检查**：程序启动约 1.5 秒后后台静默检查一次，结果缓存 6 小时避免频繁联网；发现新版时给出提示。
-- **国内网络**：内置多通道自动降级——优先走国内可用的代理（`gh-proxy.com`），失败再依次尝试直连与其他备用代理，因此**国内无法直连 GitHub 也能收到更新提示**。
-- **自动选对文件**：下载链接按操作系统自动选择——Windows 下 `.exe`，Linux 下无后缀文件，不会下错平台。
-
-拿到新版本后替换可执行文件即可，`data/` 无需改动（见「快速开始 → 升级」）。
-
-### 维护者：怎么发布新版本
-
-在仓库根目录执行一键发版脚本：
-
-```bash
-bash release.sh 1.9.13 "本次更新说明"
-```
-
-脚本自动完成：同步 4 处版本号 → 跑测试 → 提交并打 `v*` tag → 创建 Release → 推送。
-tag 推送后，[release.yml](.github/workflows/release.yml) 在 GitHub Actions 云端交叉编译 **Windows + Linux 双平台**二进制并自动挂到该 Release，**无需本机安装 mingw-w64 等编译环境**。
-
-> 前置：本机有 `cargo` 与 `gh` CLI，`gh auth login` 已登录且有 `repo` 权限，工作树干净。
-
-Release 列表：https://github.com/boy106/sports-meet-system/releases
-
-## 配置 AI 助手（可选，不影响其他功能）
-
-开源版**不内置任何密钥**。两种方式二选一：
-
-- **界面填写**：点右下角「AI 助手」→「设置」→ 填入 API 地址、模型、密钥 → 保存
-- **环境变量**：启动前设置 `AGNES_API_KEY`，例如
-
-  ```bash
-  export AGNES_API_KEY=sk-你的密钥
-  ./target/release/sports-meet --dir ./data
-  ```
-
-密钥保存在数据目录的 `ai.json`（已被 `.gitignore` 排除，不会误提交）。默认接口为 Agnes 国内站 `https://api.agnes-ai.cn/v1`，模型 `agnes-2.5-flash`，也支持其他 OpenAI 兼容接口。
-
-**注意**：密钥由浏览器直连 AI 服务，不会经过本系统后端转发；请妥善保管，别把 `ai.json` 放进公开仓库。
-
-## 典型使用流程
-
-1. **导入名单**：「报名管理」→ 导入学生名单（先加人，再按项目选报名）
-2. **录入成绩**：「成绩录入」→ 选择项目 → 逐条填写，回车自动跳下一条
-3. **批量录入**：手上有现成成绩表 →「导入成绩公布表」；是零散记录 →「AI 表格导入」
-4. **计算排名**：录入完点「计算名次与赋分」，破纪录加分和集体项目倍数会一并算入
-5. **出表**：「报表中心」→「团体总分表」→ 切换年级 → 导出 Excel
-
-时间成绩写法：`12"34` = 12.34 秒，`1'23"45` = 83.45 秒，`12秒5` = 12.5 秒，`1:23.45` 和 `12.34` 也照旧支持。秒数必须小于 60。
-
-## 项目结构
-
-```
-src/
-  main.rs              启动入口、参数解析、HTTP 服务
-  core/
-    model.rs / store.rs 数据模型与 JSON 存储
-    api.rs              全部业务接口与路由
-    scoring.rs          成绩解析、名次与赋分、校纪录
-    baoming.rs          报名表解析
-    scoresheet.rs       成绩公布表（多 sheet xlsx）解析
-    ai_table.rs         AI 粘贴文本 → 中性成绩行
-    summary.rs          团体总分表聚合与 xlsx 导出
-    ai.rs               AI 配置（无内置密钥）
-    aim/                授权与完整性模块（开源版默认不强制）
-  ...
-web/index.html         前端界面，通过 include_str! 内嵌进二进制
-tests/                 单元、集成、契约、端到端测试
-tools/                 完整性盖章脚本（开源发行可忽略）
-docs/                  历史设计与踩坑文档
-```
-
-前端没有独立构建步骤，`web/index.html` 直接改，重新 `cargo build` 即生效。
-
-## 测试
-
-```bash
 cargo test
 ```
 
-包含 470 项测试：404 项单元测试、51 项集成测试、9 项契约测试、6 项端到端测试。
+> 路径含中文时，mingw 的 ld 可能链接失败：把 `CARGO_TARGET_DIR` 设到纯英文路径即可，例如
+> `$env:CARGO_TARGET_DIR="C:\build\sports-meet"`。
 
-## 关于授权与完整性校验
+Linux（x86_64，静态 musl 最省事）：
 
-源码中保留了 `src/core/aim/` 模块及其设计文档（历史产物），但开源版做了两处调整：
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+```
 
-1. `src/core/aim/mod.rs` 的 `OPEN_SOURCE` 常量为 `true`，未盖章的 release 构建不再被判为"基线不可信"；
-2. AI 密钥不再硬编码。
+在 Windows 上也能直接交叉编译（不需要 gcc / zig / WSL）：`.cargo/config.toml` 已把 musl 目标的链接器设为
+Rust 自带的 `rust-lld`，并开启 `link-self-contained`，musl 的 libc 随 `rustup target add` 一起下载。
+产物是静态 PIE（无 `INTERP`、无 `DT_NEEDED`），任何 x86_64 Linux 发行版都能直接运行。
 
-因此**任何人都可自行编译使用，不需要激活码、不需要盖章**。如果你打算做私有发行、想恢复盖章校验，把 `OPEN_SOURCE` 改为 `false` 并按 `docs/12_密钥与防破解说明.md` 的流程执行 `tools/integrity_stamp.py` 两遍构建即可。
+> 发行 zip 里已给 `linux/sports-meet` 和 `*.sh` 设好 755 权限。若权限丢了（例如在 Windows 上重新压缩过），
+> 运行 `chmod +x sports-meet *.sh`，或直接 `sh start.sh`（脚本会自动补上 exe 的权限）。
 
-`docs/` 中部分文档记录了早期的授权与防破解设计，仅供了解演进过程，与开源版实际行为无关。
+依赖只有 `rust_xlsxwriter` 与 `zip`（见 `Cargo.toml`），HTTP / JSON / xlsx 读取均为自写。
 
-## 许可
+## 运行参数
 
-MIT License，详见 [LICENSE](LICENSE)。可以商用、修改、再发布，只需保留版权声明。
+```
+sports-meet [选项]
+  --port 8765          服务端口
+  --dir data           数据目录
+  --lan                对局域网开放（监听 0.0.0.0）
+  --local              只允许本机（覆盖 config 里的 lan）
+  --password 口令      管理口令（局域网模式强烈建议）
+  --no-browser         启动后不自动打开浏览器
+  --ignore-lock        跳过数据目录锁（排障用）
+  --gen-config [文件]  生成 config.json 模板
+  --keep-cwd           不把工作目录切到 exe 所在目录
+  --version / --help
+```
 
----
+程序启动时自动读取 exe 旁边的 `config.json`（键：`port dir web log_level undo_keep password lan open_browser`），命令行参数优先。
 
-如果这个项目帮到了你，欢迎点个 Star。
+## 目录
+
+```
+src/main.rs            启动、配置、局域网地址打印、自动打开浏览器
+src/core/api.rs        全部业务 API 与路由（import_auto / publish / compute_all / diag …）
+src/core/scoresheet.rs 学校《成绩公布表》解析（多块、抬头识别、班级写法）
+src/core/ai_table.rs   「项目/班级/姓名/成绩」四列表格解析（粘贴导入，纯本地，与 AI 无关）
+src/core/baoming.rs    名单 / 报名表解析（打 √ 的项目列）
+src/core/publish.rs    成绩公布表（JSON + xlsx）
+src/core/summary.rs    团体总分表
+src/core/store.rs      JSON 存储（原子写、损坏文件留档）
+web/index.html         前端（单文件）
+web/i18n_en.js         英文显示层（词典 + 英文使用教程；中文模式下不生效）
+dist/windows, dist/linux  发行包里的启动脚本与 config.json 模板
+tests/integration.rs   起进程的 HTTP 集成测试（全部带 --no-browser）
+tests/real_files.rs    用上一级目录里学校真实文件做端到端回归（文件不在时自动跳过）
+```
+
+## 发行包结构
+
+```
+校运会积分系统_v2.0.0/
+  sports-meet.exe  启动.bat  局域网共享启动.bat  放行防火墙端口（管理员运行）.bat
+  config.json  使用说明.txt  更新说明_v2.0.txt  installer/
+  linux/  sports-meet  start.sh  start-lan.sh  config.json  sports-meet.service
+```
+
+v2.0 改动详见 `更新说明_v2.0.txt`。`docs/` 下 01–17 为历史文档，其中涉及授权、开发者模式、加密、AI 的内容已不再适用。

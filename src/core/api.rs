@@ -52,44 +52,19 @@ pub struct Core {
     pub token_secret: String,
     /// 扩展健康状态（v1.2）：扩展名 -> 统计。
     pub ext_health: Mutex<std::collections::HashMap<String, ExtHealth>>,
-    /// 密钥与开发者模式（v1.5.1）。
-    ///
-    /// 用 `Option<Box<...>>` 而非直接内嵌，原因有二：
-    /// * `license` 是「安全横切关注点」，不属于任何单个业务模块，
-    ///   但 `Core` 是所有路由的公共上下文，放这里最自然；
-    /// * 装箱后 `Core` 的体积不受 `License` 影响，且单元测试可以
-    ///   构造"无密钥"的 `Core`，无需伪造密钥。
-    pub license: Option<Box<crate::core::license::License>>,
-    /// v1.8.0：服务端授权管理器（机器指纹 + 加密信道 + 离线降级）。
-    ///
-    /// **与 `license` 的分工**：`license` 管"开发者模式"（调试便利），
-    /// 本字段管"正式授权准入"（防白嫖）。两者互不影响。
-    ///
-    /// 用 `Mutex` 而非直接内嵌：授权管理器需要 `&mut` 才能刷新缓存与
-    /// 状态，而 `Core` 被 `Arc` 共享（handler 只拿得到 `&Core`）。
-    /// 用 `Option` 包裹使单元测试可构造"未启用授权"的 Core，
-    /// 语义与 `license` 字段保持一致。
-    pub aim: Option<Mutex<crate::core::aim::AuthManager>>,
-    /// v1.8.0：无有效授权时是否拒绝启动（"启动门禁"）。
-    ///
-    /// `true`（默认）：授权校验不通过 → 不做任何业务，只提供授权接口；
-    /// `false`（宽容）：仅提示，不拦截（便于现场排障与内部试用）。
-    pub aim_enforce: bool,
-    /// 数据文件是否加密落盘（v1.5.1，`--encrypt-data`）。
-    ///
-    /// 默认 `false`：v1.5 的数据目录是明文 JSON，直接打开就能改。
-    /// 打开后 `store` 层落盘走 `vault::write_auto`，并清理同名明文，
-    /// 避免"以为加密了、明文还躺在旁边"的假安全感。
-    pub encrypt_data: bool,
     /// v1.6.0：接口可观测统计。
     ///
     /// 由 `http` 层在分发后写入（请求数/耗时/限流拒绝数），
-    /// 由 `api` 层的 `/api/dev/status` 读出展示给诊断页。
+    /// 由诊断页读出展示。
     ///
     /// 为什么放在 `Core` 而不是 `Router`：诊断接口是**核心路由**，
     /// handler 只拿得到 `&Core`，拿不到 `Router`。放在 Core 上，
     /// 依赖方向保持 `http → api` 单向，不需要把 Router 引进来。
     pub http_stats: Mutex<HttpStats>,
+    /// 是否对局域网开放（`--lan` / 配置 `"lan": true`）。仅用于界面展示访问地址。
+    pub lan: bool,
+    /// 实际监听端口（界面展示局域网访问地址用）。
+    pub port: u16,
 }
 
 /// 接口运行统计（v1.6.0）。
@@ -183,15 +158,7 @@ pub struct ExtHealth {
 
 impl Core {
     pub fn new(data_dir: &std::path::Path, web_dir: &std::path::Path) -> Core {
-        // v1.5.1：无密钥的默认路径 —— 按明文载入。
-        // 这样所有既有单测（构造 Core 后立刻读写数据）语义不变。
-        // 需要加密的场景由 `activate_vault` 重新载入（见其文档）。
         let mut store = Store::load(data_dir);
-        // 先探测磁盘上是否存在密文，供 `load_from_disk` 选对日志级别：
-        // "只有个密文躺着、没带密钥"属于预期情形（INFO），
-        // 不该用 ERROR 吓人；真正的密钥错误才该报 ERROR。
-        let plain = data_dir.join(crate::core::store::DATA_FILE_NAME);
-        store.vault_detected = crate::core::vault::enc_path(&plain).exists() && !plain.exists();
         store.load_from_disk(data_dir);
         Core {
             store,
@@ -202,51 +169,10 @@ impl Core {
             password: None,
             token_secret: random_secret(),
             ext_health: Mutex::new(std::collections::HashMap::new()),
-            license: None,
-            aim: None,
-            aim_enforce: false, // 开源版：默认不强制授权门禁
-            encrypt_data: false,
             http_stats: Mutex::new(HttpStats::default()),
+            lan: false,
+            port: 8765,
         }
-    }
-
-    /// v1.5.1：装配密钥并完成数据载入（**加密场景专用**）。
-    ///
-    /// `Core::new` 已按明文载入一次；若本实例要加密，则在此**重新载入**：
-    /// 先用密钥武装 Store，再读盘（这时读的可能是 `.smev` 密文）。
-    ///
-    /// 顺序不可颠倒 —— 先武装再读盘。反过来会因"还没密钥就去解密"
-    /// 而读成空库，且**不会有任何报错**，是典型的静默数据丢失。
-    ///
-    /// 未启用加密时本方法只做一次幂等检查，不重复读盘。
-    pub fn activate_vault(&mut self, data_dir: &std::path::Path) {
-        // 自动探测：数据目录里若存在密文而当前未武装保险库，则按"需要解密"处理。
-        // 这样用户**无需重复记着带 --encrypt-data**（忘记它 = 数据看起来凭空消失）。
-        let plain = data_dir.join(crate::core::store::DATA_FILE_NAME);
-        let enc = crate::core::vault::enc_path(&plain);
-        if !self.encrypt_data {
-            // 只有当"密文在、明文不在"时才自动接管；否则维持原状，
-            // 避免把用户手动放回的旧明文文件也误当成密文处理。
-            if enc.exists() && !plain.exists() {
-                self.encrypt_data = true;
-                self.store.vault_detected = true;
-                log_info!("api", "检测到密文数据文件，自动进入加密读取模式");
-            } else {
-                return;
-            }
-        }
-        let seed = self
-            .license
-            .as_ref()
-            .and_then(|l| l.stream_seed())
-            .map(|s| s.to_string());
-        if !self.store.enable_vault(true, seed) {
-            // 无密钥 → Store 拒绝启用，保持明文，如实回写状态
-            self.encrypt_data = false;
-            return;
-        }
-        self.store.load_from_disk(data_dir);
-        log_info!("api", "数据保险库已启用：落盘为 .smev 密文");
     }
 
     // ------------------------------------------------------------------
@@ -606,7 +532,19 @@ impl Core {
                 Json::s(env!("CARGO_PKG_VERSION").to_string()),
             );
             o.set("security", self.security_summary_json());
+            o.set("lan", Json::Bool(self.lan));
+            o.set("port", Json::Int(self.port as i64));
+            o.set(
+                "lan_urls",
+                Json::arr(local_ipv4_list().into_iter().map(|ip| Json::s(format!("http://{}:{}/", ip, self.port)))),
+            );
             o.set("grades", Json::arr(st.grades.iter().map(|g| Json::s(g.clone()))));
+            o.set("school_name", Json::s(st.school_name.clone()));
+            o.set("setup_done", Json::Bool(st.setup_done));
+            o.set(
+                "all_grades",
+                Json::arr(crate::core::grade::ALL_GRADES.iter().map(|g| Json::s(*g))),
+            );
             o.set("class_count", Json::Int(st.class_count));
             o.set("categories", Json::arr([Json::s("径赛"), Json::s("田赛")]));
             o.set(
@@ -634,17 +572,7 @@ impl Core {
     pub fn security_summary_json(&self) -> Json {
         let mut o = Json::obj();
         o.set("password_enabled", Json::Bool(self.password.is_some()));
-        o.set("encrypt_data", Json::Bool(self.encrypt_data));
-        // v1.5.1：区分"磁盘上存在密文"与"确实已武装保险库"。
-        // 前者为真而后者为假，说明**缺少密钥**，诊断页可给出准确指引。
-        o.set("vault_enabled", Json::Bool(self.store.vault_enabled));
-        o.set("vault_detected", Json::Bool(self.store.vault_detected));
-        let (has_key, unlocked) = match self.license.as_ref() {
-            Some(l) => (l.key_ok(), l.mode().is_unlocked()),
-            None => (false, false),
-        };
-        o.set("devkey_present", Json::Bool(has_key));
-        o.set("dev_mode", Json::s(if unlocked { "unlocked" } else { "locked" }));
+        o.set("lan", Json::Bool(self.lan));
         o
     }
 
@@ -664,7 +592,9 @@ impl Core {
     pub fn set_settings(&self, patch: &Json) -> Result<Json, ApiErr> {
         let payload = patch.clone();
         let st = self.write(|d| {
-            d.settings = Self::validate_settings(&d.settings, patch)?;
+            let next = Self::validate_settings(&d.settings, patch)?;
+            Self::check_grades_removable(d, &next.grades)?;
+            d.settings = next;
             Ok(d.settings.clone())
         })?;
         log_info!("api", "设置已更新");
@@ -676,26 +606,140 @@ impl Core {
         Ok(o)
     }
 
+    /// 取消某个年级前，确认这个年级下已经没有学生和成绩，否则数据会"消失"在界面上。
+    fn check_grades_removable(d: &Data, next: &[String]) -> Result<(), ApiErr> {
+        for g in &d.settings.grades {
+            if next.contains(g) {
+                continue;
+            }
+            let n_stu = d.students.iter().filter(|s| s.grade == *g).count();
+            let n_res = d.results.iter().filter(|r| r.grade == *g).count();
+            if n_stu > 0 || n_res > 0 {
+                return Err(ApiErr::new(format!(
+                    "「{}」下还有 {} 名学生、{} 条成绩，不能取消这个年级。请先删除这些学生，或保留该年级",
+                    g, n_stu, n_res
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// v2.0：首次进入系统的设置——学校名称 + 本校有哪些年级。之后在「系统设置」里也可改。
+    pub fn setup(&self, body: &Json) -> Result<Json, ApiErr> {
+        let school = body.get_string("school_name");
+        if school.trim().is_empty() {
+            return Err(ApiErr::new("请填写学校名称"));
+        }
+        let grades = match body.get("grades") {
+            Some(Json::Arr(a)) if !a.is_empty() => a.clone(),
+            _ => return Err(ApiErr::new("请至少选择一个年级")),
+        };
+        let mut patch = Json::obj();
+        patch.set("school_name", Json::s(school.trim()));
+        patch.set("grades", Json::Arr(grades));
+        let st = self.write(|d| {
+            let mut next = Self::validate_settings(&d.settings, &patch)?;
+            Self::check_grades_removable(d, &next.grades)?;
+            next.setup_done = true;
+            d.settings = next;
+            Ok(d.settings.clone())
+        })?;
+        log_info!("api", "首次设置完成：{}（{}）", st.school_name, st.grades.join("、"));
+        crate::core::audit::record("admin", "settings.setup", &format!("学校：{}；年级：{}", st.school_name, st.grades.join("、")));
+        self.publish(EventKind::SettingsChanged, patch);
+        let mut o = Json::obj();
+        o.set("ok", Json::Bool(true));
+        o.set("settings", st.to_json());
+        Ok(o)
+    }
+
+    /// v2.0：在成绩录入页一次删除一个项目里的多名参赛者（个人：退报并删成绩；集体：删该班成绩）。
+    /// 一次操作对应一步撤销。删完自动重算该项目名次。
+    pub fn remove_entries(&self, body: &Json) -> Result<Json, ApiErr> {
+        let event_id = body.get_i64("event_id").ok_or_else(|| ApiErr::new("缺少 event_id"))?;
+        let sids: Vec<i64> = match body.get("student_ids") {
+            Some(Json::Arr(a)) => a.iter().filter_map(|v| v.as_i64()).collect(),
+            _ => Vec::new(),
+        };
+        let teams: Vec<(String, i64)> = match body.get("teams") {
+            Some(Json::Arr(a)) => a
+                .iter()
+                .filter_map(|t| Some((t.get_string("grade"), t.get_i64("class_no")?)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if sids.is_empty() && teams.is_empty() {
+            return Err(ApiErr::new("没有选中任何参赛者"));
+        }
+        let (n_reg, n_res, ev_name) = self.write(|d| {
+            let ev_name = d
+                .events
+                .iter()
+                .find(|e| e.id == event_id)
+                .map(|e| e.name.clone())
+                .ok_or_else(|| ApiErr::with_status("项目不存在", 404))?;
+            let hit_res = |r: &DomainResult| {
+                r.event_id == event_id
+                    && match r.student_id {
+                        Some(s) => sids.contains(&s),
+                        None => r.class_no.map(|c| teams.contains(&(r.grade.clone(), c))).unwrap_or(false),
+                    }
+            };
+            let regs: Vec<Json> = d
+                .registrations
+                .iter()
+                .filter(|r| r.event_id == event_id && sids.contains(&r.student_id))
+                .map(reg_to_json)
+                .collect();
+            let res: Vec<Json> = d.results.iter().filter(|r| hit_res(r)).map(result_to_json).collect();
+            d.registrations
+                .retain(|r| !(r.event_id == event_id && sids.contains(&r.student_id)));
+            d.results.retain(|r| !hit_res(r));
+            let mut p = Json::obj();
+            p.set("label", Json::s(format!("{} 删除参赛者", ev_name)));
+            p.set("registrations", Json::Arr(regs.clone()));
+            p.set("results", Json::Arr(res.clone()));
+            Self::push_undo(d, "clear_registrations", p);
+            Ok((regs.len() as i64, res.len() as i64, ev_name))
+        })?;
+        let _ = self.compute_event_inner(event_id);
+        crate::core::audit::record(
+            "admin",
+            "results.remove_entries",
+            &format!("{}：退报 {} 人，删除成绩 {} 条", ev_name, n_reg, n_res),
+        );
+        let mut o = Json::obj();
+        o.set("ok", Json::Bool(true));
+        o.set("registrations_removed", Json::Int(n_reg));
+        o.set("results_removed", Json::Int(n_res));
+        Ok(o)
+    }
+
     fn validate_settings(cur: &Settings, patch: &Json) -> Result<Settings, ApiErr> {
         let mut s = cur.clone();
         if let Some(Json::Arr(arr)) = patch.get("grades") {
             let mut grades: Vec<String> = Vec::new();
             for v in arr {
-                let g = v
-                    .as_str()
-                    .map(|x| x.trim().to_string())
-                    .unwrap_or_default();
+                let g = crate::core::grade::normalize_or_keep(v.as_str().unwrap_or(""));
                 if g.is_empty() {
-                    return Err(ApiErr::new("年级列表必须为 1~10 个不重复的非空名称"));
+                    return Err(ApiErr::new("年级列表必须为 1~16 个不重复的非空名称"));
                 }
                 if !grades.contains(&g) {
                     grades.push(g);
                 }
             }
-            if grades.is_empty() || grades.len() > 10 {
-                return Err(ApiErr::new("年级列表必须为 1~10 个不重复的非空名称"));
+            if grades.is_empty() || grades.len() > 16 {
+                return Err(ApiErr::new("年级列表必须为 1~16 个不重复的非空名称"));
             }
+            crate::core::grade::sort(&mut grades);
             s.grades = grades;
+        }
+        if let Some(v) = patch.get_str("school_name") {
+            let v = v.trim();
+            if v.chars().count() > 40 {
+                return Err(ApiErr::new("学校名称最多 40 个字"));
+            }
+            s.school_name = v.to_string();
         }
         if let Some(v) = patch.get_i64("class_count") {
             if !(1..=60).contains(&v) {
@@ -1066,7 +1110,8 @@ impl Core {
         let mut skipped: Vec<(String, String)> = Vec::new();
         self.write(|d| {
             for s in students {
-                let grade = s.grade.trim();
+                let grade_norm = crate::core::grade::normalize_or_keep(&s.grade);
+                let grade = grade_norm.as_str();
                 let name = s.name.trim();
                 if name.is_empty() || name.chars().count() > 20 {
                     skipped.push((s.name.clone(), "姓名不合法".into()));
@@ -1186,7 +1231,7 @@ impl Core {
             for e in arr {
                 entries.push(Entry {
                     name: e.get_string("name"),
-                    grade: e.get_string("grade"),
+                    grade: crate::core::grade::normalize_or_keep(&e.get_string("grade")),
                     class_no: e.get_i64("class_no").unwrap_or(0),
                     event: e.get_string("event"),
                     event_id: e.get_i64("event_id"),
@@ -1222,9 +1267,9 @@ impl Core {
             let mut merged = cur;
             for g in need {
                 if !merged.contains(&g) {
-                    if merged.len() >= 10 {
+                    if merged.len() >= 16 {
                         return Err(ApiErr::new(format!(
-                            "年级数将达到 10 个上限，无法自动添加「{}」—— 请先在设置里整理年级列表",
+                            "年级数将达到 16 个上限，无法自动添加「{}」—— 请先在设置里整理年级列表",
                             g
                         )));
                     }
@@ -1977,7 +2022,15 @@ impl Core {
         }
         t = t.replace('（', "(").replace('）', ")");
         t = t.replace("一分钟仰卧起坐", "仰卧起坐");
+        t = t.replace("1分钟仰卧起坐", "仰卧起坐");
+        t = t.replace("单手推实心球", "实心球");
+        t = t.replace("推实心球", "实心球");
+        t = t.replace("投掷毽球", "投掷沙包");
+        t = t.replace("投毽球", "投掷沙包");
+        t = t.replace("投沙包", "投掷沙包");
+        t = t.replace("投掷投掷", "投掷");
         t = t.replace("毽球", "沙包");
+        t = t.replace("跳绳(1分钟)", "跳绳").replace("一分钟跳绳", "跳绳");
         t = t.trim_end_matches("接力").trim().to_string();
         t
     }
@@ -2024,7 +2077,8 @@ impl Core {
                 80
             } else if gender_ok
                 && (have.contains(&want) || want.contains(&have))
-                && (have.len() as i32 - want.len() as i32).abs() <= 4
+                // 按「字数」比，不按字节：中文一个字 3 字节，旧写法让「单手推实心球」永远对不上「实心球」
+                && (have.chars().count() as i32 - want.chars().count() as i32).abs() <= 3
             {
                 50
             } else {
@@ -2064,7 +2118,7 @@ impl Core {
     /// （姓名,成绩）；这个一次吃整本、自己分派项目。
     pub fn import_scoresheet(&self, bytes: &[u8], dry_run: bool) -> Result<Json, ApiErr> {
         let rows = crate::core::scoresheet::parse_workbook(bytes)?;
-        self.import_rows(&rows, dry_run)
+        self.import_rows(&rows, dry_run, None)
     }
 
     /// v1.9.10：AI 粘贴文本导入。
@@ -2074,7 +2128,7 @@ impl Core {
     /// 「xlsx 能对上、粘贴对不上」。
     pub fn import_ai_table(&self, text: &str, dry_run: bool) -> Result<Json, ApiErr> {
         let rows = crate::core::ai_table::parse_text(text)?;
-        self.import_rows(&rows, dry_run)
+        self.import_rows(&rows, dry_run, None)
     }
 
     /// 年级缺省：请求里指定了就用；否则取学生最多的年级。
@@ -2083,10 +2137,14 @@ impl Core {
         if !want.is_empty() {
             return want.to_string();
         }
-        let mut best: Option<(String, usize)> = None;
+        // 有成绩的年级优先（只导了初二成绩时，不能因为初三人多就默认显示初三）；
+        // 成绩一样多再比学生人数。
+        let mut best: Option<(String, (usize, usize))> = None;
         for g in &d.settings.grades {
-            let n = d.students.iter().filter(|s| s.grade == *g).count()
-                + d.results.iter().filter(|r| r.grade == *g).count();
+            let n = (
+                d.results.iter().filter(|r| r.grade == *g).count(),
+                d.students.iter().filter(|s| s.grade == *g).count(),
+            );
             if best.as_ref().map(|(_, b)| n > *b).unwrap_or(true) {
                 best = Some((g.clone(), n));
             }
@@ -2155,10 +2213,11 @@ impl Core {
         })
     }
 
-    fn import_rows(
+    pub(crate) fn import_rows(
         &self,
         rows: &[crate::core::scoresheet::RawRow],
         dry_run: bool,
+        fallback_event: Option<i64>,
     ) -> Result<Json, ApiErr> {
         struct Planned {
             event_id: i64,
@@ -2170,19 +2229,28 @@ impl Core {
             class_raw: String,
             score_text: String,
             score_value: f64,
+            /// 表格里的原文（规范化之前）
+            raw_text: String,
+            /// Excel 时间单元格（一天的几分之几）已换算成秒
+            excel_fixed: bool,
+            /// 原文用「点」表示秒（13.02 / 1:09.99），提示老师核对
+            dot_seconds: bool,
         }
 
         let mut plan: Vec<Planned> = Vec::new();
+        let mut duplicates = 0i64;
         let mut unmatched_projects: Vec<Json> = Vec::new();
         let mut missing_students: Vec<Json> = Vec::new();
         let mut ambiguous: Vec<Json> = Vec::new();
         let mut invalid_scores: Vec<Json> = Vec::new();
+        let mut gender_mismatch: Vec<Json> = Vec::new();
 
         self.read(|d| {
             for r in rows {
                 // ---- 项目：sheet 名优先，表内「项目：」兜底 ----
                 let ev = Self::match_event_by_name(&r.project, &d.events)
-                    .or_else(|| Self::match_event_by_name(&r.project_hint, &d.events));
+                    .or_else(|| Self::match_event_by_name(&r.project_hint, &d.events))
+                    .or_else(|| fallback_event.and_then(|id| d.events.iter().find(|e| e.id == id)));
                 let Some(ev) = ev.cloned() else {
                     let mut o = Json::obj();
                     o.set("sheet", Json::s(r.sheet.clone()));
@@ -2194,7 +2262,16 @@ impl Core {
                 };
 
                 // ---- 成绩：按项目单位解析，解析不了的单独列出 ----
-                let Some(val) = crate::core::scoring::parse_score(&r.score_text, &ev.unit) else {
+                // v2.0：计时项目先看是不是 Excel 时间单元格（1:09.99 被存成 0.00081），
+                // 不换算的话会被当成 0.00081 秒，排到第一名。
+                let is_time = ev.unit == "时间";
+                let excel_secs = if is_time {
+                    crate::core::scoring::excel_day_fraction(&r.score_text)
+                } else {
+                    None
+                };
+                let parsed = excel_secs.or_else(|| crate::core::scoring::parse_score(&r.score_text, &ev.unit));
+                let Some(val) = parsed else {
                     let mut o = Json::obj();
                     o.set("sheet", Json::s(r.sheet.clone()));
                     o.set("event", Json::s(ev.name.clone()));
@@ -2204,6 +2281,13 @@ impl Core {
                     invalid_scores.push(o);
                     continue;
                 };
+                // 计时成绩统一存成 13"02 / 1'09"99
+                let score_text_std = if is_time {
+                    crate::core::scoring::format_time(val)
+                } else {
+                    r.score_text.trim().to_string()
+                };
+                let dot = is_time && excel_secs.is_none() && crate::core::scoring::uses_dot_seconds(&r.score_text);
 
                 // ---- 集体项目：按班级 ----
                 if ev.is_team {
@@ -2226,8 +2310,11 @@ impl Core {
                         class_no: Some(c),
                         name: String::new(),
                         class_raw: r.class_raw.clone(),
-                        score_text: r.score_text.clone(),
+                        score_text: score_text_std.clone(),
                         score_value: val,
+                        raw_text: r.score_text.clone(),
+                        excel_fixed: excel_secs.is_some(),
+                        dot_seconds: dot,
                     });
                     continue;
                 }
@@ -2263,8 +2350,19 @@ impl Core {
                 }
                 let mut chosen: Option<crate::core::model::Student> = None;
                 let mut why = String::new();
+                let class_hint = Self::resolve_class(&r.class_raw, &r.group, &d.settings.grades);
                 if cands.len() == 1 {
-                    chosen = Some(cands[0].clone());
+                    match &class_hint {
+                        Some((g, c)) if !(cands[0].grade == *g && cands[0].class_no == *c) => {
+                            why = format!(
+                                "名单里的「{}」在 {}，表上写的是 {}",
+                                r.name,
+                                cands[0].class_name(),
+                                r.class_raw
+                            );
+                        }
+                        _ => chosen = Some(cands[0].clone()),
+                    }
                 } else {
                     match Self::resolve_class(&r.class_raw, &r.group, &d.settings.grades) {
                         Some((g, c)) => {
@@ -2296,6 +2394,25 @@ impl Core {
                     ambiguous.push(o);
                     continue;
                 };
+                // 性别校验：女生成绩不能进男子项目（旧版不查，会把女生记进男子100米并自动补报名）
+                let wrong_gender = match (ev.gender.as_str(), stu.gender.as_str()) {
+                    ("男子", "女") | ("女子", "男") => true,
+                    _ => false,
+                };
+                if wrong_gender {
+                    let mut o = Json::obj();
+                    o.set("sheet", Json::s(r.sheet.clone()));
+                    o.set("event", Json::s(ev.name.clone()));
+                    o.set("name", Json::s(r.name.clone()));
+                    o.set("class", Json::s(r.class_raw.clone()));
+                    o.set("score", Json::s(r.score_text.clone()));
+                    o.set(
+                        "reason",
+                        Json::s(format!("{}是{}生，不能计入「{}」", stu.name, stu.gender, ev.name)),
+                    );
+                    gender_mismatch.push(o);
+                    continue;
+                }
                 plan.push(Planned {
                     event_id: ev.id,
                     event_name: ev.name.clone(),
@@ -2304,14 +2421,34 @@ impl Core {
                     class_no: Some(stu.class_no),
                     name: stu.name.clone(),
                     class_raw: r.class_raw.clone(),
-                    score_text: r.score_text.clone(),
+                    score_text: score_text_std,
                     score_value: val,
+                    raw_text: r.score_text.clone(),
+                    excel_fixed: excel_secs.is_some(),
+                    dot_seconds: dot,
                 });
             }
         });
 
+        {
+            let mut seen: Vec<(i64, Option<i64>, String, Option<i64>)> = Vec::new();
+            let mut keep: Vec<Planned> = Vec::new();
+            for p in plan.into_iter().rev() {
+                let k = (p.event_id, p.student_id, p.grade.clone(), p.class_no);
+                if !seen.contains(&k) {
+                    seen.push(k);
+                    keep.push(p);
+                } else {
+                    duplicates += 1;
+                }
+            }
+            keep.reverse();
+            plan = keep;
+        }
+
         let mut written = 0i64;
         let mut reg_added = 0i64;
+        let mut computed_events = 0i64;
         if !dry_run {
             self.write(|d| {
                 for p in &plan {
@@ -2365,6 +2502,15 @@ impl Core {
                 }
                 Ok(())
             })?;
+            // 导入后立即计算名次与得分（团体总分表只认已计算的结果）
+            let mut eids: Vec<i64> = plan.iter().map(|p| p.event_id).collect();
+            eids.sort_unstable();
+            eids.dedup();
+            for eid in eids {
+                if self.compute_event_inner(eid).is_ok() {
+                    computed_events += 1;
+                }
+            }
         }
 
         // 按项目汇总，前端直接显示「男子100米 × 12 条」
@@ -2393,12 +2539,29 @@ impl Core {
             })
             .collect();
 
+        // v2.0：计时成绩写法提示（只看最终要写入的行）
+        let note = |p: &Planned| {
+            let mut o = Json::obj();
+            o.set("event", Json::s(p.event_name.clone()));
+            o.set("name", Json::s(if p.name.is_empty() { p.class_raw.clone() } else { p.name.clone() }));
+            o.set("raw", Json::s(p.raw_text.clone()));
+            o.set("score", Json::s(p.score_text.clone()));
+            o
+        };
+        let dot_seconds: Vec<Json> = plan.iter().filter(|p| p.dot_seconds).map(note).collect();
+        let excel_time_fixed: Vec<Json> = plan.iter().filter(|p| p.excel_fixed).map(note).collect();
+
         let mut out = Json::obj();
         out.set("dry_run", Json::Bool(dry_run));
         out.set("rows", Json::Int(rows.len() as i64));
+        out.set("dot_seconds", Json::Arr(dot_seconds));
+        out.set("excel_time_fixed", Json::Arr(excel_time_fixed));
         out.set("matched", Json::Int(plan.len() as i64));
+        // 同一项目同一人出现多次（学校表常把女子项目在男子 sheet 下面再抄一遍）：只保留最后一次
+        out.set("duplicates", Json::Int(duplicates));
         out.set("written", Json::Int(written));
         out.set("registrations_added", Json::Int(reg_added));
+        out.set("computed_events", Json::Int(computed_events));
         out.set(
             "by_event",
             Json::arr(by_event.into_iter().map(|(n, c)| {
@@ -2412,47 +2575,259 @@ impl Core {
         out.set("missing_students", Json::Arr(missing_students));
         out.set("ambiguous", Json::Arr(ambiguous));
         out.set("invalid_scores", Json::Arr(invalid_scores));
+        out.set("gender_mismatch", Json::Arr(gender_mismatch));
         out.set("detail", Json::Arr(detail));
         Ok(out)
     }
 
     // -----------------------------------------------------------------------
-    // v1.9.8：AI 助手（Agnes）
+    // v2.0：拖进来就导入 —— 自动识别文件是「成绩表 / 报名表 / 学生名单」
     // -----------------------------------------------------------------------
 
-    pub fn get_ai_config(&self) -> Json {
-        crate::core::ai::AiConfig::load(&self.data_dir()).to_json()
+    /// 把上传载荷读成「工作表名 + 二维表」。xlsx 读全部工作表；
+    /// CSV/TXT 由前端先按 UTF-8 / GBK 解好码，以 `text` 传来。
+    fn upload_sheets(body: &Json) -> Result<(String, Vec<(String, Vec<Vec<String>>)>), ApiErr> {
+        let filename = body.get_string("filename");
+        let stem = std::path::Path::new(&filename)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if let Some(b64) = body.get_str("b64") {
+            let bytes = crate::core::baoming::b64_decode(b64)?;
+            if bytes.starts_with(b"PK\x03\x04") {
+                return Ok((filename, crate::core::baoming::xlsx_sheets(&bytes)?));
+            }
+            if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+                return Err(ApiErr::new(
+                    "这是旧版 .xls 文件：请用 Excel 打开后「另存为 → Excel 工作簿 (*.xlsx)」再拖进来",
+                ));
+            }
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            return Ok((filename, vec![(stem, crate::core::baoming::csv_rows(&text))]));
+        }
+        let text = body.get_string("text");
+        if text.trim().is_empty() {
+            return Err(ApiErr::new("文件内容为空"));
+        }
+        // 粘贴文本可能是制表符/Markdown，交给 ai_table 的切分器更宽容
+        let rows: Vec<Vec<String>> = if text.contains('\t') || text.contains('|') {
+            text.lines()
+                .map(|l| {
+                    let t = l.trim().trim_matches('|');
+                    if t.contains('\t') {
+                        t.split('\t').map(|c| c.trim().to_string()).collect()
+                    } else {
+                        t.split('|').map(|c| c.trim().to_string()).collect()
+                    }
+                })
+                .collect()
+        } else {
+            crate::core::baoming::csv_rows(&text)
+        };
+        Ok((filename, vec![(stem, rows)]))
     }
 
-    pub fn set_ai_config(&self, body: &Json) -> Result<Json, ApiErr> {
-        let mut c = crate::core::ai::AiConfig::load(&self.data_dir());
-        if let Some(v) = body.get_str("base_url") {
-            let v = v.trim().trim_end_matches('/');
-            if !v.is_empty() {
-                c.base_url = v.to_string();
+    /// 自动识别并导入。`dry_run=true` 只出报告不写库。
+    ///
+    /// 判定顺序（从"最确定"到"最宽松"）：
+    ///   1. 有「姓名/班级 + 成绩」表头 → 成绩表（学校公布表、单项目成绩表、汇总表都算）；
+    ///   2. 有项目列打勾 → 报名表（学生 + 报名）；
+    ///   3. 有「姓名 + 班别/年级班级」→ 学生名单（只加人）。
+    /// `kind` 可强制指定（"scores" / "baoming" / "roster"），用于识别错时手动纠正。
+    pub fn import_auto(&self, body: &Json) -> Result<Json, ApiErr> {
+        let dry = body.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+        let forced = body.get_string("kind");
+        let fallback_event = body.get_i64("event_id").filter(|v| *v > 0);
+        let (filename, sheets) = Self::upload_sheets(body)?;
+        let total_rows: usize = sheets.iter().map(|(_, r)| r.len()).sum();
+        if total_rows == 0 {
+            return Err(ApiErr::new("文件里没有读到任何内容"));
+        }
+
+        let is_scores = sheets.iter().any(|(_, rows)| {
+            crate::core::scoresheet::looks_like_scoresheet(rows)
+                || crate::core::ai_table::has_project_column(rows)
+                    && rows.iter().take(30).any(|r| r.iter().any(|c| c.contains("成绩")))
+        });
+        let kind = if !forced.is_empty() {
+            forced
+        } else if is_scores {
+            "scores".to_string()
+        } else {
+            // 报名表：能解析出至少一条报名
+            let events = self.read(|d| d.events.clone());
+            let mut reg_n = 0i64;
+            for (_, rows) in &sheets {
+                if let Ok((_, rep)) = crate::core::baoming::rows_to_payload(rows, &events) {
+                    reg_n += rep.get_i64("registrations").unwrap_or(0);
+                }
             }
-        }
-        if let Some(v) = body.get_str("model") {
-            if !v.trim().is_empty() {
-                c.model = v.trim().to_string();
+            if reg_n > 0 { "baoming".to_string() } else { "roster".to_string() }
+        };
+
+        let mut out = match kind.as_str() {
+            "scores" => {
+                let mut raw: Vec<crate::core::scoresheet::RawRow> = Vec::new();
+                for (name, rows) in &sheets {
+                    if crate::core::ai_table::has_project_column(rows) {
+                        if let Ok(v) = crate::core::ai_table::parse_table_rows(rows) {
+                            raw.extend(v);
+                            continue;
+                        }
+                    }
+                    raw.extend(crate::core::scoresheet::parse_sheet_rows(name, rows));
+                }
+                if raw.is_empty() {
+                    return Err(ApiErr::new(
+                        "认出这是成绩表，但没有一行填了成绩：请确认「成绩」列已经填写",
+                    ));
+                }
+                self.import_rows(&raw, dry, fallback_event)?
             }
-        }
-        if let Some(v) = body.get_str("api_key") {
-            // 允许清空（改为空串 = 停用 AI），但不允许写成空白
-            c.api_key = v.trim().to_string();
-        }
-        if let Some(v) = body.get("enabled").and_then(|v| v.as_bool()) {
-            c.enabled = v;
-        }
-        c.save(&self.data_dir()).map_err(ApiErr::new)?;
-        Ok(c.to_json())
+            "baoming" | "roster" => {
+                let events = self.read(|d| d.events.clone());
+                // 多个工作表时合并（男女分表的报名表很常见）
+                let mut students: Vec<Json> = Vec::new();
+                let mut regs: Vec<Json> = Vec::new();
+                let mut bad_class: Vec<Json> = Vec::new();
+                let mut last_err: Option<ApiErr> = None;
+                for (_, rows) in &sheets {
+                    let parsed = if kind == "baoming" {
+                        crate::core::baoming::rows_to_payload(rows, &events)
+                    } else {
+                        crate::core::baoming::rows_to_roster(rows)
+                    };
+                    match parsed {
+                        Ok((payload, rep)) => {
+                            if let Some(a) = payload.get("students").and_then(|v| v.as_arr()) {
+                                students.extend(a.iter().cloned());
+                            }
+                            if kind == "baoming" {
+                                if let Some(a) = payload.get("registrations").and_then(|v| v.as_arr()) {
+                                    regs.extend(a.iter().cloned());
+                                }
+                            }
+                            if let Some(a) = rep.get("bad_class").and_then(|v| v.as_arr()) {
+                                bad_class.extend(a.iter().cloned());
+                            }
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if students.is_empty() {
+                    return Err(last_err.unwrap_or_else(|| {
+                        ApiErr::new("没认出学生：表头需要有「姓名」和「班别」（或「年级」+「班级」）")
+                    }));
+                }
+                let mut payload = Json::obj();
+                payload.set("students", Json::Arr(students.clone()));
+                payload.set("registrations", Json::Arr(regs.clone()));
+                let mut o = if dry {
+                    // 预览：数一数新增多少、已存在多少
+                    let (new_n, exist_n) = self.read(|d| {
+                        let mut new_n = 0i64;
+                        let mut exist_n = 0i64;
+                        for st in &students {
+                            let name = st.get_string("name");
+                            let g = st.get_string("grade");
+                            let c = st.get_i64("class_no").unwrap_or(0);
+                            if d.students.iter().any(|x| x.name == name && x.grade == g && x.class_no == c) {
+                                exist_n += 1;
+                            } else {
+                                new_n += 1;
+                            }
+                        }
+                        (new_n, exist_n)
+                    });
+                    let mut o = Json::obj();
+                    o.set("students_in_file", Json::Int(students.len() as i64));
+                    o.set("students_new", Json::Int(new_n));
+                    o.set("students_existing", Json::Int(exist_n));
+                    o.set("registrations_in_file", Json::Int(regs.len() as i64));
+                    let sample: Vec<Json> = students.iter().take(12).cloned().collect();
+                    o.set("sample", Json::Arr(sample));
+                    o
+                } else {
+                    self.import_baoming(&payload)?
+                };
+                o.set("bad_class", Json::Arr(bad_class));
+                o
+            }
+            other => return Err(ApiErr::new(format!("未知的导入类型：{}", other))),
+        };
+        // 报名概况：导入名单后老师最关心"谁还没报名"
+        let (stu_total, stu_reg) = self.read(|d| {
+            let total = d.students.len() as i64;
+            let reg = d
+                .students
+                .iter()
+                .filter(|s| d.registrations.iter().any(|r| r.student_id == s.id))
+                .count() as i64;
+            (total, reg)
+        });
+        let label = match kind.as_str() {
+            "scores" => "成绩表",
+            "baoming" => "报名表（学生 + 报名项目）",
+            _ => "学生名单",
+        };
+        out.set("kind", Json::s(kind.clone()));
+        out.set("kind_label", Json::s(label));
+        out.set("filename", Json::s(filename));
+        out.set("dry_run", Json::Bool(dry));
+        out.set("sheets", Json::Int(sheets.len() as i64));
+        out.set("students_total", Json::Int(stu_total));
+        out.set("students_registered", Json::Int(stu_reg));
+        out.set("students_unregistered", Json::Int(stu_total - stu_reg));
+        Ok(out)
     }
 
-    /// 给 AI 的现场快照：项目进度 + 班级名单概况。
+    /// 成绩公布表（JSON）：预览、PNG、打印共用。
+    pub fn publish_json(&self, event_ids: &[i64], grade: &str, only_points: bool) -> Json {
+        self.read(|d| {
+            let t = crate::core::publish::build(d, event_ids, grade, only_points);
+            let mut j = crate::core::publish::to_json(&t);
+            j.set("title", Json::s(crate::core::publish::title_for(&d.settings.school_name)));
+            j.set("school_name", Json::s(d.settings.school_name.clone()));
+            j
+        })
+    }
+
+    /// 成绩公布表 xlsx（文件名, 字节流）。
+    pub fn publish_xlsx(&self, event_ids: &[i64], grade: &str, only_points: bool) -> (String, Vec<u8>) {
+        self.read(|d| {
+            let t = crate::core::publish::build(d, event_ids, grade, only_points);
+            let name = if t.len() == 1 {
+                format!("成绩公布表_{}{}.xlsx", t[0].grade, t[0].event_name)
+            } else {
+                format!("成绩公布表_{}个项目.xlsx", t.len())
+            };
+            (name, crate::core::publish::to_xlsx(&t))
+        })
+    }
+
+    /// 一键计算全部项目（设置改了积分表后重算用）。
+    pub fn compute_all(&self) -> Json {
+        let ids: Vec<i64> = self.read(|d| d.events.iter().map(|e| e.id).collect());
+        let mut n = 0i64;
+        for id in ids {
+            if let Ok((scored, _)) = self.compute_event_inner(id) {
+                if scored > 0 {
+                    n += 1;
+                }
+            }
+        }
+        let mut o = Json::obj();
+        o.set("ok", Json::Bool(true));
+        o.set("events", Json::Int(n));
+        o.set("message", Json::s(format!("已重新计算 {} 个项目的名次与得分", n)));
+        o
+    }
+
+    /// 现场快照：各项目报名/录入进度 + 各班报名概况（进度条与「未报名」统计共用）。
     ///
     /// 刻意只给聚合量、不给几百个学生明细 —— 一是省 token，
     /// 二是明细可以让模型用 action 让前端去查，避免把全校名单塞进上下文。
-    pub fn ai_context(&self) -> Json {
+    pub fn progress_context(&self) -> Json {
         self.read(|d| {
             let mut evs: Vec<Json> = Vec::new();
             for e in &d.events {
@@ -2535,11 +2910,17 @@ impl Core {
                 .ok_or_else(|| ApiErr::with_status("项目不存在", 404))?
                 .clone();
             for e in entries {
-                let score_text = e.get_str("score_text").unwrap_or_default().trim().to_string();
-                let score_value = if score_text.is_empty() {
+                let raw_text = e.get_str("score_text").unwrap_or_default().trim().to_string();
+                let score_value = if raw_text.is_empty() {
                     None
                 } else {
-                    scoring::parse_score(&score_text, &ev.unit)
+                    scoring::parse_score(&raw_text, &ev.unit)
+                };
+                // v2.0：计时成绩一律存成 13"02 / 1'09"99，录 13.02 也显示成 13"02
+                let score_text = if score_value.is_some() {
+                    scoring::canonical_score_text(&raw_text, &ev.unit)
+                } else {
+                    raw_text
                 };
                 if !score_text.is_empty() && score_value.is_none() {
                     invalid += 1;
@@ -2684,27 +3065,42 @@ impl Core {
                 .filter(|(_, r)| r.event_id == event_id)
                 .map(|(i, _)| i)
                 .collect();
-            let values: Vec<Option<f64>> =
-                rows.iter().map(|&i| d.results[i].score_value).collect();
-            let ranked_list = scoring::rank_entries(&values, &ev, &st);
-            for (local, r) in rows.iter().enumerate() {
-                let hit = ranked_list.iter().find(|x| x.entry_index == local);
-                let row = &mut d.results[*r];
-                match hit {
-                    Some(h) => {
-                        row.rank = Some(h.rank);
-                        row.points = Some(h.points);
-                        row.broke_record = h.broke_record;
-                    }
-                    None => {
-                        row.rank = None;
-                        row.points = None;
-                        row.broke_record = false;
-                    }
+            // 按年级分组各自排名：校运会是「初一组 / 初二组 / 初三组」分开比、分开计分的。
+            // 旧版把所有年级混在一起排，初一的学生拿不到前六名的分。
+            let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+            for &i in &rows {
+                let g = d.results[i].grade.clone();
+                match groups.iter_mut().find(|(k, _)| *k == g) {
+                    Some((_, v)) => v.push(i),
+                    None => groups.push((g, vec![i])),
                 }
             }
-            let scored = values.iter().filter(|v| v.is_some()).count();
-            Ok((scored, ranked_list.len()))
+            let mut scored = 0usize;
+            let mut ranked_n = 0usize;
+            for (_, idxs) in &groups {
+                let values: Vec<Option<f64>> =
+                    idxs.iter().map(|&i| d.results[i].score_value).collect();
+                let ranked_list = scoring::rank_entries(&values, &ev, &st);
+                for (local, r) in idxs.iter().enumerate() {
+                    let hit = ranked_list.iter().find(|x| x.entry_index == local);
+                    let row = &mut d.results[*r];
+                    match hit {
+                        Some(h) => {
+                            row.rank = Some(h.rank);
+                            row.points = Some(h.points);
+                            row.broke_record = h.broke_record;
+                        }
+                        None => {
+                            row.rank = None;
+                            row.points = None;
+                            row.broke_record = false;
+                        }
+                    }
+                }
+                scored += values.iter().filter(|v| v.is_some()).count();
+                ranked_n += ranked_list.len();
+            }
+            Ok((scored, ranked_n))
         })?;
         log_info!(
             "api",
@@ -3168,22 +3564,59 @@ impl Core {
         };
 
         r("GET", "/api/meta", |c, _| Ok(Response::json(&c.meta_json())));
+        // ---- v2.0：拖拽自动导入 / 成绩公布表 / 一键重算 / 诊断 ----
+        r("POST", "/api/import/auto", |c, req| {
+            let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
+            Ok(Response::json(&c.import_auto(&body)?))
+        });
+        r("GET", "/api/publish", |c, req| {
+            let ids = parse_id_list(req.query_get("events").as_deref());
+            let grade = req.query_get("grade").unwrap_or_default();
+            let only = req.query_get("only_points").as_deref() == Some("1");
+            Ok(Response::json(&c.publish_json(&ids, &grade, only)))
+        });
+        r("GET", "/api/export/publish", |c, req| {
+            let ids = parse_id_list(req.query_get("events").as_deref());
+            let grade = req.query_get("grade").unwrap_or_default();
+            let only = req.query_get("only_points").as_deref() == Some("1");
+            let (name, bytes) = c.publish_xlsx(&ids, &grade, only);
+            Ok(Response::download(
+                &name,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                &bytes,
+            ))
+        });
+        r("POST", "/api/compute/all", |c, _| Ok(Response::json(&c.compute_all())));
+        r("POST", "/api/setup", |c, req| {
+            let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
+            Ok(Response::json(&c.setup(&body)?))
+        });
+        r("POST", "/api/results/remove", |c, req| {
+            let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
+            Ok(Response::json(&c.remove_entries(&body)?))
+        });
+        r("GET", "/api/diag/http", |c, _| {
+            let st = c.http_stats.lock_recover();
+            let mut o = Json::obj();
+            o.set("total", Json::Int(st.total as i64));
+            o.set("ok", Json::Int(st.ok_count as i64));
+            o.set("client_err", Json::Int(st.client_err as i64));
+            o.set("server_err", Json::Int(st.server_err as i64));
+            o.set("limited", Json::Int(st.limited as i64));
+            o.set("avg_ms", Json::Num((st.avg_ms() * 100.0).round() / 100.0));
+            o.set("error_rate", Json::Num((st.error_rate() * 1000.0).round() / 1000.0));
+            o.set("slowest_ms", Json::Num((st.slowest_ms * 100.0).round() / 100.0));
+            o.set("slowest_path", Json::s(st.slowest_path.clone()));
+            o.set("lan", Json::Bool(c.lan));
+            o.set("password_enabled", Json::Bool(c.password.is_some()));
+            Ok(Response::json(&o))
+        });
+
         r("GET", "/api/stats", |c, _| Ok(Response::json(&c.stats_json())));
         r("GET", "/api/settings", |c, _| Ok(Response::json(&c.get_settings())));
         r("POST", "/api/settings", |c, req| {
             let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
             Ok(Response::json(&c.set_settings(&body)?))
-        });
-        // v1.9.8：AI 助手配置与现场快照（前端直连 Agnes，无需后端代理）
-        r("GET", "/api/ai/config", |c, _| {
-            Ok(Response::json(&c.get_ai_config()))
-        });
-        r("POST", "/api/ai/config", |c, req| {
-            let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
-            Ok(Response::json(&c.set_ai_config(&body)?))
-        });
-        r("GET", "/api/ai/context", |c, _| {
-            Ok(Response::json(&c.ai_context()))
         });
         r("POST", "/api/backup", |c, _| {
             let name = c.backup("manual")?;
@@ -3245,24 +3678,9 @@ impl Core {
         });
         r("DELETE", "/api/events/{id}", |c, req| {
             let id = path_i64(req, "id")?;
-            // v1.5.1：开发者模式下视同已确认。
-            // 业务层的 `?confirm=1` 预检旨在"防误触"，而 devmode 的三重条件
-            // （本机 + 密钥 + 风险确认）已足以说明这是**有意为之**的调试动作；
-            // 若仍拦一道，诊断页签上的"清理测试数据"就形同虚设。
-            //
-            // 补偿措施：devmode 下跳过预检的同时**写一条审计**，把"谁在什么
-            // 时候用开发者模式删了哪个项目"钉在哈希链上 —— 便利是用可追溯
-            // 换来的，不是白拿的（见《自我约束文档》规则 9 的补充说明）。
-            if req.dev_mode && req.query_get("confirm").as_deref() != Some("1") {
-                crate::core::audit::record(
-                    "devmode",
-                    "dev_bypass_confirm",
-                    &format!("开发者模式跳过删除预检：项目 #{}", id),
-                );
-            }
             Ok(Response::json(&c.delete_event(
                 id,
-                req.query_get("confirm").as_deref() == Some("1") || req.dev_mode,
+                req.query_get("confirm").as_deref() == Some("1"),
             )?))
         });
 
@@ -3328,17 +3746,9 @@ impl Core {
         });
         r("DELETE", "/api/students/{id}", |c, req| {
             let id = path_i64(req, "id")?;
-            // v1.5.1：同 DELETE /api/events/{id}，devmode 下视同已确认并留痕
-            if req.dev_mode && req.query_get("confirm").as_deref() != Some("1") {
-                crate::core::audit::record(
-                    "devmode",
-                    "dev_bypass_confirm",
-                    &format!("开发者模式跳过删除预检：学生 #{}", id),
-                );
-            }
             Ok(Response::json(&c.delete_student(
                 id,
-                req.query_get("confirm").as_deref() == Some("1") || req.dev_mode,
+                req.query_get("confirm").as_deref() == Some("1"),
             )?))
         });
 
@@ -3355,13 +3765,6 @@ impl Core {
         });
         r("POST", "/api/registrations/clear", |c, req| {
             let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
-            if req.dev_mode {
-                crate::core::audit::record(
-                    "devmode",
-                    "dev_clear_registrations",
-                    "开发者模式清空报名（跳过二次口令）",
-                );
-            }
             Ok(Response::json(&c.clear_registrations(&body)?))
         });
         // v1.9.3：可下载的报名表模板（xlsx 默认 / ?fmt=csv）。
@@ -3476,7 +3879,7 @@ impl Core {
 
         // v1.9.8：各项目录入进度（项目下拉里显示 12/24，并支持只看未录完）
         r("GET", "/api/results/progress", |c, _| {
-            let ctx = c.ai_context();
+            let ctx = c.progress_context();
             let mut o = Json::obj();
             o.set(
                 "events",
@@ -3500,22 +3903,17 @@ impl Core {
                 .get("entries")
                 .and_then(|v| v.as_arr()).cloned()
                 .unwrap_or_default();
-            Ok(Response::json(&c.save_results_bulk(eid, &entries)?))
+            let mut out = c.save_results_bulk(eid, &entries)?;
+            // 保存即计算名次与得分：老师不用再记得点「计算」
+            let computed = c.compute_event_inner(eid).map(|(s, _)| s > 0).unwrap_or(false);
+            out.set("computed", Json::Bool(computed));
+            Ok(Response::json(&out))
         });
         r("POST", "/api/results/clear", |c, req| {
             let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
             let eid = body
                 .get_i64("event_id")
                 .ok_or_else(|| ApiErr::new("缺少 event_id"))?;
-            // v1.5.1：本接口在路由侧直接传 `true`，本就不走预检；
-            // 但"清空成绩"损失面大，devmode 下额外留痕便于事后核对。
-            if req.dev_mode {
-                crate::core::audit::record(
-                    "devmode",
-                    "dev_clear_results",
-                    &format!("开发者模式清空项目 #{} 成绩", eid),
-                );
-            }
             Ok(Response::json(&c.clear_event_results(eid, true)?))
         });
         r("POST", "/api/compute", |c, req| {
@@ -3583,13 +3981,6 @@ impl Core {
         // v1.9.3：直接上传填好的报名表 xlsx / csv（保留上面的 JSON 入口兼容脚本）。
         r("POST", "/api/import/baoming_file", |c, req| {
             let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
-            if req.dev_mode {
-                crate::core::audit::record(
-                    "devmode",
-                    "dev_import_baoming_file",
-                    "开发者模式从文件导入报名表",
-                );
-            }
             Ok(Response::json(&c.import_baoming_file(&body)?))
         });
         // v1.9.8：整本《成绩公布表》导入（每个项目一个 sheet）。
@@ -3605,17 +3996,6 @@ impl Core {
                 .get("dry_run")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if req.dev_mode {
-                crate::core::audit::record(
-                    "devmode",
-                    "dev_import_scoresheet",
-                    if dry {
-                        "开发者模式预览成绩公布表"
-                    } else {
-                        "开发者模式导入成绩公布表"
-                    },
-                );
-            }
             Ok(Response::json(&c.import_scoresheet(&bytes, dry)?))
         });
         // v1.9.10：AI 整理好的表格（Markdown / 制表符 / CSV）直接粘贴导入。
@@ -3627,17 +4007,6 @@ impl Core {
                 .get("dry_run")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if req.dev_mode {
-                crate::core::audit::record(
-                    "devmode",
-                    "dev_import_ai_table",
-                    if dry {
-                        "开发者模式预览 AI 表格导入"
-                    } else {
-                        "开发者模式导入 AI 表格"
-                    },
-                );
-            }
             Ok(Response::json(&c.import_ai_table(text, dry)?))
         });
         // v1.9.10：团体总分表（与学校《得分表》最后一页同版式）。
@@ -3659,13 +4028,6 @@ impl Core {
         // 与上面的报名表导入并列，互不覆盖；不产生任何报名。
         r("POST", "/api/import/roster_file", |c, req| {
             let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
-            if req.dev_mode {
-                crate::core::audit::record(
-                    "devmode",
-                    "dev_import_roster_file",
-                    "开发者模式从文件导入名单",
-                );
-            }
             Ok(Response::json(&c.import_roster_file(&body)?))
         });
         // v1.1：统一多格式导出 /api/export?fmt=csv|tsv|md|html|xlsx|json&type=results|registrations|students|all
@@ -3851,131 +4213,8 @@ impl Core {
         // `GET /api/dev/status` 是只读的，且**永不返回密钥或种子**，
         // 只返回布尔量与指纹前缀（前 4 位），便于运维核对部署一致性。
 
-        // 开发者模式状态（只读，任何来源可查 —— 不含敏感信息）
-        r("GET", "/api/dev/status", |c, req| {
-            let mut o = Json::obj();
-            match c.license.as_ref() {
-                Some(lic) => {
-                    for (k, v) in lic.status_json_fields() {
-                        o.set(k, v);
-                    }
-                    // 把「本机来源」这一重条件也如实告知前端，
-                    // 这样前端能准确解释"为什么解锁按钮点了没反应"
-                    o.set("from_loopback", Json::Bool(req.from_loopback));
-                    o.set("dev_mode", Json::s(
-                        if req.dev_mode { "unlocked" } else { "locked" }
-                    ));
-                }
-                None => {
-                    // 理论上 main.rs 总会设置 Some，这里是防御性分支
-                    o.set("key_present", Json::Bool(false));
-                    o.set("risk_acked", Json::Bool(false));
-                    o.set("can_unlock", Json::Bool(false));
-                    o.set("dev_mode", Json::s("locked"));
-                    o.set("from_loopback", Json::Bool(req.from_loopback));
-                }
-            }
-            o.set("encrypt_data", Json::Bool(c.encrypt_data));
-            // v1.6.0：接口可观测统计（诊断页展示）
-            if let Ok(st) = c.http_stats.lock() {
-                let mut h = Json::obj();
-                h.set("total", Json::Int(st.total as i64));
-                h.set("ok", Json::Int(st.ok_count as i64));
-                h.set("client_err", Json::Int(st.client_err as i64));
-                h.set("server_err", Json::Int(st.server_err as i64));
-                h.set("limited", Json::Int(st.limited as i64));
-                h.set("avg_ms", Json::Num((st.avg_ms() * 100.0).round() / 100.0));
-                h.set("error_rate", Json::Num((st.error_rate() * 10000.0).round() / 10000.0));
-                h.set("slowest_ms", Json::Num((st.slowest_ms * 100.0).round() / 100.0));
-                h.set("slowest_path", Json::s(st.slowest_path.clone()));
-                // v1.6.0：限流快照
-                h.set("rate_allowed", Json::Int(st.rate_allowed as i64));
-                h.set("rate_rejected", Json::Int(st.rate_rejected as i64));
-                h.set("rate_sources", Json::Int(st.rate_sources as i64));
-                o.set("http_stats", h);
-            }
-            o.set(
-                "seed_fingerprint",
-                Json::s(
-                    c.license
-                        .as_ref()
-                        .and_then(|l| l.stream_seed())
-                        .map(crate::core::vault::seed_fingerprint)
-                        .unwrap_or_else(|| "（无密钥）".into()),
-                ),
-            );
-            Ok(Response::json(&o))
-        });
 
-        // 解锁开发者模式
-        r("POST", "/api/dev/unlock", |c, req| {
-            let lic = c
-                .license
-                .as_ref()
-                .ok_or_else(|| ApiErr::new("本实例未启用密钥机制"))?;
-            // 条件 1+3 已由 License 决定；这里补条件 2（本机来源）
-            if !req.from_loopback {
-                // 明确告知"必须本机"，因为这**不是**秘密 ——
-                // 攻击者本来就知道自己不在本机，隐藏这条没有安全收益，
-                // 而如实告知能帮正常使用者快速定位问题。
-                let mut o = Json::obj();
-                o.set("error", Json::s("开发者模式仅允许从本机（127.0.0.1）解锁"));
-                o.set("dev_mode", Json::s("locked"));
-                o.set("reason", Json::s("remote_source"));
-                return Ok(Response::json_with_status(&o, 403));
-            }
-            if !lic.can_unlock() {
-                let mut o = Json::obj();
-                o.set(
-                    "error",
-                    Json::s("无法解锁：未提供有效密钥，或未以 --i-know-the-risk 确认风险"),
-                );
-                o.set("dev_mode", Json::s("locked"));
-                o.set("reason", Json::s("prerequisites_missing"));
-                return Ok(Response::json_with_status(&o, 403));
-            }
-            if !lic.unlock() {
-                return Err(ApiErr::new("解锁失败（状态机拒绝）"));
-            }
-            // 解锁是安全态变更，必须留痕（actor 固定为 devmode）
-            crate::core::audit::record(
-                "devmode",
-                "dev_unlock",
-                "开发者模式已解锁（本机 + 密钥 + 风险确认三重条件齐备）",
-            );
-            log_warn!("dev", "开发者模式已解锁 —— 本次会话跳过危险操作二次确认");
-            let mut o = Json::obj();
-            o.set("ok", Json::Bool(true));
-            o.set("dev_mode", Json::s("unlocked"));
-            o.set(
-                "warning",
-                Json::s("开发者模式已开启：危险操作不再二次确认，全部动作写入审计"),
-            );
-            Ok(Response::json(&o))
-        });
 
-        // 上锁（关闭开发者模式）
-        r("POST", "/api/dev/lock", |c, req| {
-            let lic = c
-                .license
-                .as_ref()
-                .ok_or_else(|| ApiErr::new("本实例未启用密钥机制"))?;
-            let was = lic.lock();
-            if was {
-                crate::core::audit::record(
-                    "devmode",
-                    "dev_lock",
-                    "开发者模式已上锁，安全边界恢复",
-                );
-                log_info!("dev", "开发者模式已上锁");
-            }
-            let mut o = Json::obj();
-            o.set("ok", Json::Bool(true));
-            o.set("dev_mode", Json::s("locked"));
-            o.set("was_unlocked", Json::Bool(was));
-            o.set("from_loopback", Json::Bool(req.from_loopback));
-            Ok(Response::json(&o))
-        });
 
         // ---- v1.7 新增：赛程编排（秩序册）----
         //
@@ -4006,212 +4245,13 @@ impl Core {
             crate::core::schedule_api::get_lanes(c, req)
         });
 
-        // ---- v1.8.0 新增：服务端授权（机器指纹 + 离线降级）----
-        //
-        // 接口分工：
-        //   GET  /api/aim/status       当前授权状态（脱敏，任何来源可查）
-        //   POST /api/aim/activate     用密钥激活（联网校验，写缓存）
-        //   POST /api/aim/verify       重新联网校验/续期
-        //   POST /api/aim/deactivate   清除本地授权缓存
-        //
-        // 安全性：这些接口**不要求管理口令** —— 它们自身就是授权入口，
-        // 若再要求口令会形成"想授权得先有口令，而口令属于授权能力"的
-        // 死锁（与 /api/dev/* 的取舍同理，见 http.rs 的鉴权白名单）。
-        // 它们不是危险操作：激活只写本地缓存，不触碰业务数据。
-        r("GET", "/api/aim/status", |c, _req| {
-            let j = match c.aim.as_ref() {
-                Some(m) => {
-                    let mgr = m.lock_recover();
-                    crate::core::aim::status_json(Some(&mgr))
-                }
-                None => crate::core::aim::status_json(None),
-            };
-            let mut o = Json::obj();
-            o.set("ok", Json::Bool(true));
-            o.set("aim", j);
-            // 同时告知"无授权时是否拦截业务"，让前端能解释界面为何不可用
-            o.set("enforce", Json::Bool(c.aim_enforce));
-            Ok(Response::json(&o))
-        });
 
-        r("POST", "/api/aim/activate", |c, req| {
-            let mgr_ref = c
-                .aim
-                .as_ref()
-                .ok_or_else(|| ApiErr::new("本实例未启用服务端授权校验"))?;
-            let body = req
-                .json()
-                .map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
-            let key = body.get_str("key").unwrap_or("").to_string();
-            let note = body.get_str("note").unwrap_or("").to_string();
-            // kind 缺省按持久处理：多数场景是"发一台机器的长期授权"
-            let kind = body.get_str("kind").unwrap_or("persistent");
-            let mut mgr = mgr_ref.lock_recover();
-            let d = if kind == "temporary" {
-                mgr.activate_temporary(&key, &note)
-            } else {
-                mgr.activate_persistent(&key, &note)
-            };
-            // 授权状态变更属安全事件，写审计（actor 固定 aim）
-            crate::core::audit::record(
-                "aim",
-                "aim_activate",
-                &format!(
-                    "授权激活：{} / {} / 指纹 {}… / {}",
-                    d.kind.as_str(),
-                    d.state.as_str(),
-                    d.hwid_short,
-                    d.message
-                ),
-            );
-            let mut o = Json::obj();
-            o.set("ok", Json::Bool(d.state.is_granted()));
-            o.set("aim", crate::core::aim::status_json(Some(&mgr)));
-            Ok(Response::json(&o))
-        });
 
-        r("POST", "/api/aim/verify", |c, _req| {
-            let mgr_ref = c
-                .aim
-                .as_ref()
-                .ok_or_else(|| ApiErr::new("本实例未启用服务端授权校验"))?;
-            let mut mgr = mgr_ref.lock_recover();
-            let d = mgr.verify_online();
-            let mut o = Json::obj();
-            o.set("ok", Json::Bool(d.state.is_granted()));
-            o.set("aim", crate::core::aim::status_json(Some(&mgr)));
-            Ok(Response::json(&o))
-        });
 
-        r("POST", "/api/aim/trial", |c, req| {
-            let mgr_ref = c
-                .aim
-                .as_ref()
-                .ok_or_else(|| ApiErr::new("本实例未启用服务端授权校验"))?;
-            // 可选 body：{"key": "..."}。给了 key 就先校验是否是内置试用密钥。
-            let key = req
-                .json()
-                .ok()
-                .and_then(|b| b.get_str("key").map(|s| s.to_string()))
-                .unwrap_or_default();
-            let mut mgr = mgr_ref.lock_recover();
-            if !key.is_empty() && !mgr.is_trial_key(&key) {
-                // 不是试用密钥 → 明确告知，不误判为"启用失败"
-                let mut o = Json::obj();
-                o.set("ok", Json::Bool(false));
-                o.set("reason", Json::s("这不是内置试用密钥"));
-                o.set("aim", crate::core::aim::status_json(Some(&mgr)));
-                return Ok(Response::json(&o));
-            }
-            let d = mgr.activate_trial();
-            crate::core::audit::record(
-                "aim",
-                "aim_trial",
-                &format!("试用启用：{} / {}", d.state.as_str(), d.message),
-            );
-            let mut o = Json::obj();
-            o.set("ok", Json::Bool(d.state.is_granted()));
-            o.set("aim", crate::core::aim::status_json(Some(&mgr)));
-            Ok(Response::json(&o))
-        });
 
-        r("POST", "/api/aim/deactivate", |c, _req| {
-            let mgr_ref = c
-                .aim
-                .as_ref()
-                .ok_or_else(|| ApiErr::new("本实例未启用服务端授权校验"))?;
-            let mut mgr = mgr_ref.lock_recover();
-            let d = mgr.deactivate();
-            crate::core::audit::record("aim", "aim_deactivate", &d.message);
-            let mut o = Json::obj();
-            o.set("ok", Json::Bool(false));
-            o.set("aim", crate::core::aim::status_json(Some(&mgr)));
-            Ok(Response::json(&o))
-        });
 
-        // ---- v1.9.0 新增：48 位激活密钥（数字/字母/符号/汉字交替）----
-        //
-        // 与上面的服务端密钥（在线校验）相互独立：
-        //   POST /api/aim/key/activate    用 48 位密钥激活（完全离线）
-        //   GET  /api/aim/key/status      密钥状态 + 本机指纹（申请密钥用）
-        //   POST /api/aim/key/deactivate  停用密钥（删文件 + 清计量）
-        //
-        // 为什么单独给完整指纹：密钥与机器指纹绑定，用户必须能把指纹
-        // 报给签发方才能买到能用的密钥。指纹由硬件派生、不可伪造，
-        // 公开它不削弱任何防护（没有对应密钥，知道指纹也无从激活）。
-        // 该接口仍是授权入口，同样不要求管理口令（理由同 /api/aim/*）。
-        r("POST", "/api/aim/key/activate", |c, req| {
-            let mgr_ref = c
-                .aim
-                .as_ref()
-                .ok_or_else(|| ApiErr::new("本实例未启用授权管理（密钥激活不可用）"))?;
-            let body = req
-                .json()
-                .map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
-            let key = body.get_str("key").unwrap_or("").to_string();
-            let mut mgr = mgr_ref.lock_recover();
-            let d = mgr.activate_key(&key);
-            crate::core::audit::record(
-                "aim",
-                "aim_key_activate",
-                &format!("48 位密钥激活：{} / {}", d.state.as_str(), d.message),
-            );
-            let mut o = Json::obj();
-            o.set("ok", Json::Bool(d.state.is_granted()));
-            o.set("message", Json::s(d.message.clone()));
-            o.set("aim", crate::core::aim::status_json(Some(&mgr)));
-            Ok(Response::json(&o))
-        });
 
-        r("GET", "/api/aim/key/status", |c, _req| {
-            let mut o = Json::obj();
-            o.set("ok", Json::Bool(true));
-            match c.aim.as_ref() {
-                Some(m) => {
-                    let mgr = m.lock_recover();
-                    // 完整指纹：用户凭它向签发方购买/索取绑定的 48 位密钥
-                    o.set("hwid", Json::s(mgr.hwid()));
-                    o.set("hwid_short", Json::s(mgr.hwid_info().short_id()));
-                    o.set("degraded", Json::Bool(mgr.hwid_info().degraded));
-                    if let Some(kj) = mgr.key_fields() {
-                        o.set("key", kj);
-                    }
-                    o.set(
-                        "key_activated",
-                        Json::Bool(mgr.key_license().is_some()),
-                    );
-                    o.set(
-                        "aim",
-                        crate::core::aim::status_json(Some(&mgr)),
-                    );
-                }
-                None => {
-                    o.set("hwid", Json::s(""));
-                    o.set("key_activated", Json::Bool(false));
-                    o.set(
-                        "aim",
-                        crate::core::aim::status_json(None),
-                    );
-                }
-            }
-            o.set("enforce", Json::Bool(c.aim_enforce));
-            Ok(Response::json(&o))
-        });
 
-        r("POST", "/api/aim/key/deactivate", |c, _req| {
-            let mgr_ref = c
-                .aim
-                .as_ref()
-                .ok_or_else(|| ApiErr::new("本实例未启用授权管理（密钥停用不可用）"))?;
-            let mut mgr = mgr_ref.lock_recover();
-            let d = mgr.deactivate_key();
-            crate::core::audit::record("aim", "aim_key_deactivate", &d.message);
-            let mut o = Json::obj();
-            o.set("ok", Json::Bool(false));
-            o.set("message", Json::s(d.message.clone()));
-            o.set("aim", crate::core::aim::status_json(Some(&mgr)));
-            Ok(Response::json(&o))
-        });
 
         v
     }
@@ -4361,6 +4401,38 @@ impl Core {
 // ---------------------------------------------------------------------------
 
 /// 当前 Unix 时间戳（秒）。
+/// 本机局域网 IPv4 地址（用于提示「其他电脑怎么访问」）。
+///
+/// 做法：对几个不同网段的地址做一次 UDP `connect`——UDP 的 connect
+/// **不发送任何数据包**，只让系统选出路由用的本机地址，所以断网也安全。
+pub fn local_ipv4_list() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for target in ["10.255.255.255:9", "192.168.255.255:9", "172.31.255.255:9", "8.8.8.8:9"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(std::net::SocketAddr::V4(a)) = sock.local_addr() {
+                    let ip = *a.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                        let t = ip.to_string();
+                        if !out.contains(&t) {
+                            out.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 「1,2,3」→ [1,2,3]；空或缺省 → 空（表示全部）。
+fn parse_id_list(v: Option<&str>) -> Vec<i64> {
+    v.unwrap_or_default()
+        .split([',', '，', ' '])
+        .filter_map(|x| x.trim().parse::<i64>().ok())
+        .collect()
+}
+
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

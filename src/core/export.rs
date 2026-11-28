@@ -165,7 +165,7 @@ pub fn render_html(title: &str, table: &[Vec<String>]) -> String {
         }
         out.push_str("</tr>");
     }
-    out.push_str("</table><p style=\"color:#64748b;font-size:12px;margin-top:16px;\">同和中学校运会积分系统 v1.1 导出 · 2026届二班 曾令韬 制作</p></body></html>");
+    out.push_str("</table><p style=\"color:#64748b;font-size:12px;margin-top:16px;\">校运会积分系统 导出</p></body></html>");
     out
 }
 
@@ -254,7 +254,7 @@ pub fn baoming_template_rows(events: &[Event]) -> Vec<Vec<String>> {
     let female = bm_cols(events, "女子");
     let mut rows: Vec<Vec<String>> = Vec::new();
     rows.push(vec![
-        "同和中学校运会 · 运动员报名表（下载后填写，保存即可上传导入）".into(),
+        "校运会 · 运动员报名表（下载后填写，保存即可上传导入）".into(),
     ]);
 
     let section = |rows: &mut Vec<Vec<String>>, title: &str, cols: &[String], seq_end: i64| {
@@ -351,7 +351,7 @@ pub fn roster_template_rows() -> Vec<Vec<String>> {
     let width = 5;
     let mut rows: Vec<Vec<String>> = Vec::new();
     rows.push(vec![
-        "同和中学校运会 · 参赛名单（只导人选；项目请在系统「报名」页选）".into(),
+        "校运会 · 参赛名单（只导人选；项目请在系统「报名」页选）".into(),
     ]);
     rows.push(vec![
         "姓名".into(),

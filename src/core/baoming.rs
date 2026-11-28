@@ -333,7 +333,7 @@ pub fn xlsx_rows(bytes: &[u8]) -> Result<Vec<Vec<String>>, ApiErr> {
 // CSV → 二维表
 // ---------------------------------------------------------------------------
 
-fn csv_rows(text: &str) -> Vec<Vec<String>> {
+pub fn csv_rows(text: &str) -> Vec<Vec<String>> {
     let t = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
@@ -429,6 +429,7 @@ pub(crate) fn parse_class(raw: &str) -> Option<(String, i64)> {
         if let Some(r) = cs.iter().position(|c| *c == '）' || *c == ')') {
             if r > l + 1 {
                 let grade: String = cs[..l].iter().collect::<String>().trim().to_string();
+                let grade = crate::core::grade::normalize_or_keep(&grade);
                 let num: String = cs[l + 1..r].iter().collect::<String>().trim().to_string();
                 if !grade.is_empty() {
                     if let Ok(n) = num.parse::<i64>() {
@@ -446,6 +447,7 @@ pub(crate) fn parse_class(raw: &str) -> Option<(String, i64)> {
     }
     if k > 0 && k < cs.len() {
         let grade: String = cs[..k].iter().collect::<String>().trim().to_string();
+        let grade = crate::core::grade::normalize_or_keep(&grade);
         let num: String = cs[k..].iter().collect();
         if !grade.is_empty() {
             if let Ok(n) = num.parse::<i64>() {
@@ -552,7 +554,8 @@ fn resolve_class(raw: &str, grade: Option<&str>) -> Option<(String, i64)> {
     }
     // 完整写法已在上一步尝试过；这里只接受纯数字班号。
     let num = raw.trim_end_matches('班').trim();
-    num.parse::<i64>().ok().filter(|n| *n > 0).map(|n| (g.to_string(), n))
+    let g = crate::core::grade::normalize_or_keep(g);
+    num.parse::<i64>().ok().filter(|n| *n > 0).map(|n| (g, n))
 }
 
 /// 通用解析：`events = Some(..)` 时解析项目勾选（报名表）；
@@ -709,7 +712,7 @@ pub fn rows_to_roster(rows: &[Vec<String>]) -> Result<(Json, Json), ApiErr> {
 }
 
 /// 读取文件为二维表：xlsx 走内置扫描，其余按 CSV/文本。
-fn read_rows(filename: &str, bytes: &[u8]) -> Result<Vec<Vec<String>>, ApiErr> {
+pub fn read_rows(filename: &str, bytes: &[u8]) -> Result<Vec<Vec<String>>, ApiErr> {
     let is_xlsx = bytes.starts_with(b"PK\x03\x04")
         || filename.to_ascii_lowercase().ends_with(".xlsx");
     if is_xlsx {
@@ -771,6 +774,12 @@ mod tests {
         assert_eq!(parse_class("初一7班"), Some(("初一".into(), 7)));
         assert_eq!(parse_class(""), None);
         assert_eq!(parse_class("七年级"), None);
+        // v2.0：12 个年级的各种写法归一
+        assert_eq!(parse_class("八年级7班"), Some(("初二".into(), 7)));
+        assert_eq!(parse_class("高一(3)班"), Some(("高一".into(), 3)));
+        assert_eq!(parse_class("三年级2班"), Some(("三年级".into(), 2)));
+        assert_eq!(parse_class("小学五年级（1）班"), Some(("五年级".into(), 1)));
+        assert_eq!(parse_class("初中二年级3班"), Some(("初二".into(), 3)));
     }
 
     #[test]

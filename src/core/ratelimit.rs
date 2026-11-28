@@ -30,7 +30,7 @@ pub enum Bucket {
     Read,
     /// 写操作（POST/DELETE 业务写）
     Write,
-    /// 敏感操作（换取令牌、开发者模式解锁）——配额最严
+    /// 敏感操作（换取令牌）——配额最严
     Sensitive,
 }
 
@@ -51,14 +51,13 @@ impl Bucket {
 
     /// 非本机来源的配额（严格）。
     ///
-    /// 本工具默认只监听 127.0.0.1，非本机流量属"非预期"，
-    /// 因此配额定得低——真出现说明有人把它暴露到了局域网，
-    /// 限流同时也起到提醒作用（日志里有 WARN）。
+    /// 局域网模式（`--lan`）下其他老师的电脑走这一档。录成绩时一行一存，
+    /// 写配额要够一位老师连续快速录入；敏感入口（换令牌）仍然收紧，防猜口令。
     fn quota_remote(self) -> u32 {
         match self {
-            Bucket::Read => 120,
-            Bucket::Write => 40,
-            Bucket::Sensitive => 5,
+            Bucket::Read => 400,
+            Bucket::Write => 150,
+            Bucket::Sensitive => 10,
         }
     }
 

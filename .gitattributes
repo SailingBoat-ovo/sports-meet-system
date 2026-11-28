@@ -1,0 +1,4 @@
+# 启动脚本必须保持 GBK + CRLF 原样（cmd 解析依赖），不做换行转换
+*.bat -text
+*.sh text eol=lf
+*.rs text eol=lf

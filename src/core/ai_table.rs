@@ -100,22 +100,21 @@ fn header_at(rows: &[Vec<String>]) -> Option<usize> {
 
 /// 表头上方的「组别：初二组」之类，用于纯数字班号补年级。
 fn group_hint(rows: &[Vec<String>], upto: usize) -> String {
+    // 注意：中文是多字节字符，绝不能按字节下标切片（旧版 `t[2..]` 会 panic，
+    // release 构建 panic=abort 时整个服务直接退出）。
     for row in rows.iter().take(upto.min(6)) {
-        for c in row {
+        for (i, c) in row.iter().enumerate() {
             let t = c.trim();
-            for sep in ["：", ":"] {
-                if let Some(rest) = t.strip_prefix(&format!("组别{}", sep)) {
-                    let v = rest.trim().trim_end_matches('组');
-                    if !v.is_empty() {
-                        return normalize_group(v);
-                    }
-                }
+            let Some(rest) = t.strip_prefix("组别") else {
+                continue;
+            };
+            let v = rest.trim_start_matches(['：', ':']).trim().trim_end_matches('组').trim();
+            if !v.is_empty() {
+                return normalize_group(v);
             }
-            if t.starts_with("组别") && t.len() > 2 {
-                let v = t[2..].trim_start_matches(['：', ':']).trim().trim_end_matches('组');
-                if !v.is_empty() {
-                    return normalize_group(v);
-                }
+            // 「组别：」单独一格，值在右边的格子里
+            if let Some(next) = row.iter().skip(i + 1).map(|x| x.trim()).find(|x| !x.is_empty()) {
+                return normalize_group(next.trim_end_matches('组'));
             }
         }
     }
@@ -131,7 +130,7 @@ fn normalize_group(raw: &str) -> String {
 pub fn parse_text(text: &str) -> Result<Vec<RawRow>, ApiErr> {
     let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
-        return Err(ApiErr::new("粘贴框是空的：把 AI 整理好的表格粘进来"));
+        return Err(ApiErr::new("粘贴框是空的：把整理好的成绩表粘进来"));
     }
     let rows: Vec<Vec<String>> = text
         .lines()
@@ -141,6 +140,23 @@ pub fn parse_text(text: &str) -> Result<Vec<RawRow>, ApiErr> {
     if rows.is_empty() {
         return Err(ApiErr::new("没读到任何一行内容"));
     }
+    parse_table_rows(&rows)
+}
+
+/// 表头里有「项目」列（每行自带项目名）的表格：粘贴文本、Excel/CSV 汇总表共用。
+pub fn has_project_column(rows: &[Vec<String>]) -> bool {
+    header_at(rows)
+        .map(|h| find_col(&rows[h], &["项目", "比赛项目"]).is_some())
+        .unwrap_or(false)
+}
+
+/// 已切好单元格的二维表 → 中性行。
+pub fn parse_table_rows(rows: &[Vec<String>]) -> Result<Vec<RawRow>, ApiErr> {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.trim().to_string()).collect::<Vec<_>>())
+        .filter(|r: &Vec<String>| r.iter().any(|c| !c.is_empty()) && !is_separator(r))
+        .collect();
     let Some(hri) = header_at(&rows) else {
         return Err(ApiErr::new(
             "第一行要写表头，至少包含「项目」和「姓名」（或「成绩」）两个词，例如：项目 班级 姓名 成绩",
@@ -253,6 +269,17 @@ mod tests {
     fn rows_without_score_are_skipped() {
         let t = "项目,班级,姓名,成绩\n男子100米,初二3,张三,\n男子100米,初二1,李四,12.9\n";
         assert_eq!(parse_text(t).unwrap().len(), 1);
+    }
+
+    /// 回归：「组别：」单独一格时旧版按字节切片会 panic。
+    #[test]
+    fn group_label_alone_in_cell_does_not_panic() {
+        let t = "组别：	八年级组
+项目	班级	姓名	成绩
+男子100米	3	张三	12.8
+";
+        let rows = parse_text(t).unwrap();
+        assert_eq!(rows[0].group, "初二");
     }
 
     #[test]

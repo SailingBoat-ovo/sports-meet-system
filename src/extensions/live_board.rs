@@ -131,80 +131,60 @@ impl LiveBoard {
                 grades.set(g, Json::Arr(table));
             }
 
-            // 最近有成绩的项目（按结果 id 倒序取前 8 个不同项目）
+            // v2.0：按「项目 × 年级」分块（各年级分开排名，混在一起名次会重复）。
+            // 全部已计算的块都给，按最后一条成绩倒序；显示哪些、分几页由大屏前端决定。
             let mut recent_events: Vec<Json> = Vec::new();
-            // 收集已计算的项目，按"最后一条成绩的 id"倒序
-            let mut last_result_of: HashMap<i64, i64> = HashMap::new();
+            let mut last_of: HashMap<(i64, String), i64> = HashMap::new();
             for r in &d.results {
                 if r.points.is_none() {
                     continue;
                 }
-                let e = last_result_of.entry(r.event_id).or_insert(0);
+                let e = last_of.entry((r.event_id, r.grade.clone())).or_insert(0);
                 if r.id > *e {
                     *e = r.id;
                 }
             }
-            let mut ordered: Vec<(i64, i64)> = last_result_of.into_iter().collect();
-            ordered.sort_by(|a, b| b.1.cmp(&a.1)); // 按最后成绩 id 倒序
-            for (eid, _) in ordered.into_iter().take(8) {
-                if let Some(ev) = d.events.iter().find(|e| e.id == eid) {
-                    let mut rows: Vec<Json> = Vec::new();
-                    let mut list: Vec<&crate::core::model::Result> = d
-                        .results
-                        .iter()
-                        .filter(|r| r.event_id == eid && r.points.is_some())
-                        .collect();
-                    list.sort_by_key(|r| r.rank.unwrap_or(i64::MAX));
-                    for r in list.into_iter().take(6) {
-                        let who = if let Some(sid) = r.student_id {
-                            d.students
-                                .iter()
-                                .find(|s| s.id == sid)
-                                .map(|s| s.name.clone())
-                                .unwrap_or_else(|| format!("学生 {}", sid))
-                        } else {
-                            format!("{}{}班", r.grade, r.class_no.unwrap_or(0))
-                        };
-                        let mut row = Json::obj();
-                        row.set("rank", Json::Int(r.rank.unwrap_or(0)));
-                        row.set("who", Json::s(who));
-                        row.set(
-                            "grade",
-                            Json::s(
-                                d.students
-                                    .iter()
-                                    .find(|s| Some(s.id) == r.student_id)
-                                    .map(|s| s.grade.clone())
-                                    .unwrap_or_else(|| r.grade.clone()),
-                            ),
-                        );
-                        row.set(
-                            "class_no",
-                            Json::Int(
-                                d.students
-                                    .iter()
-                                    .find(|s| Some(s.id) == r.student_id)
-                                    .map(|s| s.class_no)
-                                    .or(r.class_no)
-                                    .unwrap_or(0),
-                            ),
-                        );
-                        row.set("score_text", Json::s(r.score_text.clone()));
-                        row.set(
-                            "points",
-                            r.points.map(Json::Num).unwrap_or(Json::Null),
-                        );
-                        row.set("broke_record", Json::Bool(r.broke_record));
-                        rows.push(row);
-                    }
-                    let mut eo = Json::obj();
-                    eo.set("event_id", Json::Int(eid));
-                    eo.set("name", Json::s(ev.name.clone()));
-                    eo.set("category", Json::s(ev.category.clone()));
-                    eo.set("unit", Json::s(ev.unit.clone()));
-                    eo.set("rows", Json::Arr(rows));
-                    recent_events.push(eo);
+            let mut ordered: Vec<((i64, String), i64)> = last_of.into_iter().collect();
+            ordered.sort_by(|a, b| b.1.cmp(&a.1));
+            for ((eid, grade), _) in ordered {
+                let Some(ev) = d.events.iter().find(|e| e.id == eid) else { continue };
+                let mut list: Vec<&crate::core::model::Result> = d
+                    .results
+                    .iter()
+                    .filter(|r| r.event_id == eid && r.grade == grade && r.points.is_some())
+                    .collect();
+                list.sort_by_key(|r| (r.rank.unwrap_or(i64::MAX), r.id));
+                let mut rows: Vec<Json> = Vec::new();
+                for r in list {
+                    let stu = r.student_id.and_then(|sid| d.students.iter().find(|s| s.id == sid));
+                    let who = match (r.student_id, stu) {
+                        (Some(_), Some(s)) => s.name.clone(),
+                        (Some(sid), None) => format!("学生 {}", sid),
+                        (None, _) => format!("{}{}班", r.grade, r.class_no.unwrap_or(0)),
+                    };
+                    let mut row = Json::obj();
+                    row.set("rank", Json::Int(r.rank.unwrap_or(0)));
+                    row.set("who", Json::s(who));
+                    row.set("grade", Json::s(stu.map(|s| s.grade.clone()).unwrap_or_else(|| r.grade.clone())));
+                    row.set(
+                        "class_no",
+                        Json::Int(stu.map(|s| s.class_no).or(r.class_no).unwrap_or(0)),
+                    );
+                    row.set("team", Json::Bool(r.student_id.is_none()));
+                    row.set("score_text", Json::s(r.score_text.clone()));
+                    row.set("points", r.points.map(Json::Num).unwrap_or(Json::Null));
+                    row.set("broke_record", Json::Bool(r.broke_record));
+                    rows.push(row);
                 }
+                let mut eo = Json::obj();
+                eo.set("event_id", Json::Int(eid));
+                eo.set("name", Json::s(ev.name.clone()));
+                eo.set("grade", Json::s(grade.clone()));
+                eo.set("category", Json::s(ev.category.clone()));
+                eo.set("unit", Json::s(ev.unit.clone()));
+                eo.set("is_team", Json::Bool(ev.is_team));
+                eo.set("rows", Json::Arr(rows));
+                recent_events.push(eo);
             }
 
             // 在场破纪录历史（供大屏做"破纪录滚动条"）
@@ -212,7 +192,7 @@ impl LiveBoard {
             let mut rec_list: Vec<&crate::core::model::Result> =
                 d.results.iter().filter(|r| r.broke_record).collect();
             rec_list.sort_by_key(|r| std::cmp::Reverse(r.id));
-            for r in rec_list.into_iter().take(10) {
+            for r in rec_list.into_iter().take(50) {
                 let ev = d.events.iter().find(|e| e.id == r.event_id);
                 let who = if let Some(sid) = r.student_id {
                     d.students
@@ -265,8 +245,13 @@ impl LiveBoard {
                     t.set("events", Json::Int(d.events.len() as i64));
                     t.set("students", Json::Int(d.students.len() as i64));
                     t.set("results", Json::Int(d.results.len() as i64));
+                    // 已计算的「项目」数（原来误数成了成绩条数，大屏上会出现 120/40 个项目）
+                    let mut done: Vec<i64> = d.results.iter().filter(|r| r.points.is_some()).map(|r| r.event_id).collect();
+                    done.sort_unstable();
+                    done.dedup();
+                    t.set("computed", Json::Int(done.len() as i64));
                     t.set(
-                        "computed",
+                        "computed_results",
                         Json::Int(d.results.iter().filter(|r| r.points.is_some()).count() as i64),
                     );
                     t

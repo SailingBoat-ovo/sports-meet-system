@@ -5,7 +5,6 @@
 use crate::core::api::Core;
 use crate::core::error::{ApiErr, ApiResult};
 use crate::core::json::{parse_query, url_decode, Json};
-use crate::core::sync::LockExt;
 use crate::{log_debug, log_error, log_info, log_warn};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,12 +28,6 @@ pub struct Request {
     pub params: HashMap<String, String>,
     /// v1.5.1：本请求是否来自本机回环地址（TCP 对端，不可伪造）。
     pub from_loopback: bool,
-    /// v1.5.1：本请求是否处于**开发者模式已解锁**状态。
-    ///
-    /// 该字段是三重条件的合取结果，由 `dispatch_inner` 统一计算后注入，
-    /// handler 只读不写 —— handler 不得自行判定 devmode，否则容易漏掉
-    /// 某个条件造成边界松动。
-    pub dev_mode: bool,
 }
 
 impl Request {
@@ -306,7 +299,7 @@ fn classify_bucket(method: &str, path: &str) -> crate::core::ratelimit::Bucket {
     use crate::core::ratelimit::Bucket;
 
     // 1. 敏感入口：防字典尝试
-    if path == "/api/auth/token" || path.starts_with("/api/dev/") {
+    if path == "/api/auth/token" {
         return Bucket::Sensitive;
     }
     // 2. 只读 POST
@@ -596,24 +589,6 @@ impl Router {
         headers: HashMap<String, String>,
         from_loopback: bool,
     ) -> Response {
-        // ---- v1.5.1 开发者模式生效判定 ----
-        // 三重条件的**最后一公里**：前两重（密钥匹配、风险确认）已在
-        // `License` 构造时确定，第三重（来源为本机）在这里合入。
-        //
-        // `dev_mode` 一旦为真，本请求将：
-        //   * 跳过敏感操作二次确认（428 预检）；
-        //   * 允许访问 `/api/dev/*` 管理接口；
-        //   * 审计条的 actor 记为 `devmode`（见下方审计写入点）。
-        //
-        // 安全性：`from_loopback` 直接来自 TCP 对端地址，客户端无法伪造。
-        let dev_mode = from_loopback
-            && self
-                .core
-                .license
-                .as_ref()
-                .map(|l| l.mode().is_unlocked())
-                .unwrap_or(false);
-
         // ---- v1.5 安全加固：写操作鉴权（令牌优先，口令兜底） ----
         // 语义与 v1.4 保持兼容：未设口令 → 完全免鉴权。
         // 设了口令后，POST/DELETE 需满足以下任一：
@@ -633,12 +608,10 @@ impl Router {
         // 401，诊断页签的解锁按钮完全失效。切记：鉴权白名单必须与本条
         // `is_sensitive_path` 的覆盖面一起审，别只看 HTTP 方法（规则 15）。
         let readonly_post = matches!(path, "/api/smart/parse");
-        let is_dev_endpoint = path.starts_with("/api/dev/");
         let needs_auth = is_write
             && self.core.password.is_some()
             && path != "/api/auth/token"
-            && !readonly_post
-            && !is_dev_endpoint;
+            && !readonly_post;
         if needs_auth {
             let given = headers
                 .get("authorization")
@@ -671,7 +644,6 @@ impl Router {
         if is_write
             && self.core.password.is_some()
             && is_sensitive_path(method, path)
-            && !dev_mode
         {
             let given = headers
                 .get("x-confirm-password")
@@ -708,51 +680,6 @@ impl Router {
                 );
             }
         }
-        // ---- v1.8.0 授权门禁（服务端密钥校验）----
-        //
-        // 语义：当实例启用了服务端授权（`aim` 为 Some）且配置为强制
-        // （`aim_enforce`），而当前授权判定**未通过**时：
-        //
-        //   * 放行一组"授权自助接口"：状态查询、激活、校验、停用；
-        //   * 放行静态页面（否则用户看不到激活界面，陷入死锁）；
-        //   * 其余业务接口一律 403，并返回**可执行**的激活指引。
-        //
-        // 设计要点（踩坑预防）：
-        // 1. **必须放行静态页**。若把 `/` 也拦掉，用户打开就是一片 JSON
-        //    错误，连"在哪儿输密钥"都看不到 —— 这是最容易犯的错。
-        // 2. `aim` 为 None（未启用授权）时本判定**恒为放行**，
-        //    因此 v1.7.0 的行为完全不受影响（规则 20：老数据/老配置零迁移）。
-        // 3. 判定结果来自 `AuthManager::last_decision()`（启动时算好 + 
-        //    激活后刷新），**不在每个请求里发网络请求** —— 否则断网时
-        //    每个请求都要等 3 秒超时，界面会卡死。
-        let blocked_by_aim = if let Some(m) = self.core.aim.as_ref() {
-            if self.core.aim_enforce && !aim_path_allowed(path) {
-                // v1.9.0：不再只看启动时快照。密钥过期 / 配额耗尽 /
-                // 试用到时必须在**当前请求**生效，否则长跑的服务器会
-                // 凭过期快照一直放行（见 AuthManager::recheck_gate）。
-                let mut mgr = m.lock_recover();
-                !mgr.recheck_gate()
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if blocked_by_aim {
-            let mut detail = Json::obj();
-            detail.set("aim_state", Json::s("denied"));
-            detail.set(
-                "howto",
-                Json::s("请在「诊断 → 软件授权」中粘贴 48 位激活密钥并激活（完全离线），或联系管理员获取授权"),
-            );
-            let err = ApiErr::with_status(
-                "本软件尚未获得有效授权：请先在「诊断 → 软件授权」页输入激活密钥完成激活（离线即可，无需联网）",
-                403,
-            )
-            .with_data(detail);
-            return Response::json_with_status(&crate::core::envelope::err_envelope(&err), 403);
-        }
-
         // 核心路由
         for r in &self.routes {
             if r.method != method {
@@ -767,7 +694,6 @@ impl Router {
                     headers,
                     params,
                     from_loopback,
-                    dev_mode,
                 };
                 // v1.6.0：成功响应统一套信封。**这是唯一的成功包装点** ——
                 // 全部 47 条核心路由都从这里出，无需逐个改 handler，
@@ -822,6 +748,8 @@ impl Router {
                 // 2) 磁盘没有 → 回退到内嵌资源
                 if rel == "/index.html" {
                     EMBEDDED_INDEX.as_bytes().to_vec()
+                } else if rel == "/i18n_en.js" {
+                    EMBEDDED_I18N_EN.as_bytes().to_vec()
                 } else {
                     log_debug!("http", "静态资源不存在且无内嵌副本：{}", rel);
                     return None;
@@ -855,6 +783,10 @@ impl Router {
 /// 代价：改一行 html 就要重编译（约 2 秒），且二进制大 117 KB。
 /// 两者权衡后认为划算 —— 想热修仍可用 `--web` 覆盖。
 pub const EMBEDDED_INDEX: &str = include_str!("../../web/index.html");
+
+/// v2.0：英文显示层（`web/i18n_en.js`），同样编进二进制。
+/// 中文模式下页面照样加载它，但脚本第一步就判断语言并直接返回。
+pub const EMBEDDED_I18N_EN: &str = include_str!("../../web/i18n_en.js");
 
 /// 判定是否为本地回环来源（v1.5.1）。
 ///
@@ -905,19 +837,6 @@ pub fn is_sensitive_path(method: &str, path: &str) -> bool {
             || path == "/api/registrations/clear";
     }
     false
-}
-
-/// 授权门禁允许放行的路径（v1.8.0）。
-///
-/// 只放行两类：
-/// * **授权自助接口** `/api/aim/*` —— 不放行则用户无法激活，形成死锁；
-/// * **非 API 的静态资源**（首页 HTML / 脚本 / 图标）—— 不放行则用户
-///   看到的只是一段错误 JSON，找不到激活入口。
-///
-/// 刻意**不放行** `/api/meta`、`/api/stats` 等业务接口：授权未通过时
-/// 这些数据不应下发（否则"读数据"本身就构成部分可用，削弱门禁意义）。
-pub fn aim_path_allowed(path: &str) -> bool {
-    path.starts_with("/api/aim/") || !path.starts_with("/api/")
 }
 
 /// 判定静态资源路径是否安全（v1.2）。

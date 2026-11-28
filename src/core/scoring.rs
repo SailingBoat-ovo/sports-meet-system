@@ -41,6 +41,23 @@ fn normalize_time_text(raw: &str) -> String {
     if s.ends_with(':') {
         s.push_str("00");
     }
+    // v2.0：用点同时表示分和秒的写法 `1.09.99` = 1 分 09 秒 99
+    if !s.contains(':') {
+        let d: Vec<&str> = s.split('.').collect();
+        let digits = |x: &str| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit());
+        if d.len() == 3 && d.iter().all(|x| digits(x)) && d[1].len() <= 2 {
+            s = format!("{}:{}.{}", d[0], d[1], d[2]);
+        }
+    }
+    // v2.0：秒表导出常见的 `1:09:99`（第三段是百分秒）
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() == 3
+        && parts[1].len() == 2
+        && parts[2].len() == 2
+        && parts[1..].iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
+    {
+        s = format!("{}:{}.{}", parts[0], parts[1], parts[2]);
+    }
     s
 }
 
@@ -54,6 +71,11 @@ pub fn parse_score(text: &str, unit: &str) -> Option<f64> {
         return None;
     }
     if unit == "时间" {
+        // 科学计数法（如 8.1006944444444445E-4）只会来自 Excel 的时间单元格，
+        // 那是「一天的几分之几」，不是秒；导入时由 excel_day_fraction 换算，这里一律不收。
+        if raw.contains(['e', 'E']) {
+            return None;
+        }
         let s = normalize_time_text(raw);
         if s.is_empty() {
             return None;
@@ -108,23 +130,68 @@ pub fn validate_score_text(text: &str, unit: &str) -> (bool, String) {
 /// 录入框提示语。
 pub fn unit_hint(unit: &str) -> &'static str {
     match unit {
-        "时间" => "如 12\"34 或 1:23.45（12.8、12秒5 也认）",
+        "时间" => "如 13\"02 或 1'09\"99（13.02、1:09.99 也认，保存后统一显示为 13\"02）",
         "米" => "如 5.23 米",
         "个" => "如 12 个",
         _ => "数字",
     }
 }
 
+/// v2.0：计时成绩统一用秒表记法显示——`'` 分、`"` 秒（秒和百分秒都补两位）：
+/// - 13.02 秒 → `13"02`；12.5 秒 → `12"50`；9 秒 → `9"00`
+/// - 69.99 秒 → `1'09"99`；600 秒 → `10'00"00`
+pub fn format_time(value: f64) -> String {
+    let cs = (value * 100.0).round() as i64;
+    let (m, rem) = (cs / 6000, cs % 6000);
+    let (sec, c) = (rem / 100, rem % 100);
+    if m > 0 {
+        format!("{}'{:02}\"{:02}", m, sec, c)
+    } else {
+        format!("{}\"{:02}", sec, c)
+    }
+}
+
+/// 写入成绩前统一文本：计时项目能解析就改成 `13"02` / `1'09"99`；
+/// 解析不了的原样保留（让老师看到自己写了什么再改），其他单位只去首尾空白。
+pub fn canonical_score_text(text: &str, unit: &str) -> String {
+    if unit == "时间" {
+        if let Some(v) = parse_score(text, unit) {
+            return format_time(v);
+        }
+    }
+    text.trim().to_string()
+}
+
+/// Excel 把 `1:09.99` 这类输入自动变成「时间」单元格，xlsx 里存的是一天的几分之几
+/// （1 分 09 秒 99 ≈ 0.00081）。读出来是 0~1 之间的小数或科学计数法，按 ×86400 换回秒。
+/// 真正的计时成绩不可能不到 1 秒，所以 0~1 之间的纯数字一律视为这种情况。
+pub fn excel_day_fraction(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '-' | '+')) {
+        return None;
+    }
+    let v: f64 = t.parse().ok()?;
+    if !(v > 0.0 && v < 1.0) {
+        return None;
+    }
+    let secs = (v * 86400.0 * 100.0).round() / 100.0;
+    (secs > 0.0).then_some(secs)
+}
+
+/// 计时成绩是不是用「点」表示秒（13.02、1:09.99、1.09.99）。
+/// 这种写法在 Excel / WPS 里容易被自动当成数字或时间：末尾 0 被吃掉、按列格式四舍五入、
+/// 1:09.99 变成时间小数……导入时提示老师核对，并建议改用 13"02 / 1'09"99 的写法。
+pub fn uses_dot_seconds(text: &str) -> bool {
+    let t = text.trim();
+    let has_dot = t.contains(['.', '．', '。', ',', '，']);
+    let has_mark = t.contains(['"', '＂', '“', '”', '″', '〃', '秒']);
+    has_dot && !has_mark
+}
+
 /// 数值格式化为展示文本。
 pub fn format_score(value: f64, unit: &str) -> String {
     if unit == "时间" {
-        let minutes = (value / 60.0).floor() as i64;
-        let seconds = value - (minutes as f64) * 60.0;
-        if minutes > 0 {
-            format!("{}:{:05.2}", minutes, seconds)
-        } else {
-            format!("{:.2}", seconds)
-        }
+        format_time(value)
     } else if unit == "个" {
         format!("{}", (value.round()) as i64)
     } else {
@@ -347,6 +414,67 @@ mod tests {
         assert_eq!(parse_score("--5", "米"), None);
     }
 
+    #[test]
+    fn stopwatch_display_format() {
+        assert_eq!(format_time(13.02), "13\"02");
+        assert_eq!(format_time(12.5), "12\"50");
+        assert_eq!(format_time(9.0), "9\"00");
+        assert_eq!(format_time(69.99), "1'09\"99");
+        assert_eq!(format_time(600.0), "10'00\"00");
+        assert_eq!(format_time(59.999), "1'00\"00"); // 四舍五入进位到分
+        // 各种写法统一成 '"
+        for (raw, want) in [
+            ("13.02", "13\"02"),
+            ("13\"02", "13\"02"),
+            ("13秒02", "13\"02"),
+            ("1:09.99", "1'09\"99"),
+            ("1.09.99", "1'09\"99"),
+            ("1:09:99", "1'09\"99"),
+            ("1'9\"99", "1'09\"99"),
+            ("1分9秒99", "1'09\"99"),
+            (" 12.5 ", "12\"50"),
+        ] {
+            assert_eq!(canonical_score_text(raw, "时间"), want, "{}", raw);
+        }
+        // 解析不了的原样保留；其他单位不动
+        assert_eq!(canonical_score_text("abc", "时间"), "abc");
+        assert_eq!(canonical_score_text(" 5.23 ", "米"), "5.23");
+        // 1.09.99 不能被当成 1.09 秒
+        assert_eq!(parse_score("1.09.99", "时间"), Some(69.99));
+        // 连续两个点不是分隔符
+        assert_eq!(parse_score("12..5", "时间"), None);
+        assert_eq!(parse_score("1.123.5", "时间"), None);
+        // 1:2:3 这种不规范的三段仍然拒绝
+        assert_eq!(parse_score("1:2:3", "时间"), None);
+    }
+
+    #[test]
+    fn excel_time_cells_are_converted_not_read_as_seconds() {
+        // Excel 把 1:09.99 存成 69.99/86400
+        let cell = format!("{}", 69.99f64 / 86400.0);
+        assert_eq!(excel_day_fraction(&cell), Some(69.99));
+        assert_eq!(excel_day_fraction("8.1006944444444445E-4"), Some(69.99));
+        assert_eq!(excel_day_fraction("1.5069444444444445E-4"), Some(13.02));
+        // 正常的秒数不动
+        assert_eq!(excel_day_fraction("13.02"), None);
+        assert_eq!(excel_day_fraction("13\"02"), None);
+        assert_eq!(excel_day_fraction("1:09.99"), None);
+        // 科学计数法不能直接当秒数收下
+        assert_eq!(parse_score("8.1006944444444445E-4", "时间"), None);
+    }
+
+    #[test]
+    fn dot_seconds_detection() {
+        assert!(uses_dot_seconds("13.02"));
+        assert!(uses_dot_seconds("1:09.99"));
+        assert!(uses_dot_seconds("1.09.99"));
+        assert!(uses_dot_seconds("13，02"));
+        assert!(!uses_dot_seconds("13\"02"));
+        assert!(!uses_dot_seconds("1'09\"99"));
+        assert!(!uses_dot_seconds("13秒02"));
+        assert!(!uses_dot_seconds("13"));
+    }
+
     // ---------------- 录入校验 ----------------
 
     #[test]
@@ -368,9 +496,9 @@ mod tests {
 
     #[test]
     fn format_score_rules() {
-        assert_eq!(format_score(12.345, "时间"), "12.35"); // 不足 1 分不带分号
-        assert_eq!(format_score(83.45, "时间"), "1:23.45"); // 1 分 23.45 秒
-        assert_eq!(format_score(60.0, "时间"), "1:00.00");
+        assert_eq!(format_score(12.345, "时间"), "12\"35"); // 不足 1 分只有 "
+        assert_eq!(format_score(83.45, "时间"), "1'23\"45"); // 1 分 23.45 秒
+        assert_eq!(format_score(60.0, "时间"), "1'00\"00");
         assert_eq!(format_score(12.0, "个"), "12");
         assert_eq!(format_score(12.6, "个"), "13"); // 四舍五入
         assert_eq!(format_score(5.234, "米"), "5.23");

@@ -1,0 +1,13 @@
+# systemd 服务示例：复制到 /etc/systemd/system/ ，把 /opt/sports-meet 换成实际目录
+# sudo systemctl daemon-reload && sudo systemctl enable --now sports-meet
+[Unit]
+Description=Sports meet scoring system
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/sports-meet
+ExecStart=/opt/sports-meet/sports-meet --lan --no-browser
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

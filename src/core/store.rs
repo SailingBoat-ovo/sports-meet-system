@@ -164,6 +164,13 @@ impl Data {
                 });
             }
         }
+        // v2.0：旧数据里的计时成绩（13.02、1:09.99）统一显示为 13"02 / 1'09"99
+        let time_events: Vec<i64> = d.events.iter().filter(|e| e.unit == "时间").map(|e| e.id).collect();
+        for r in d.results.iter_mut() {
+            if let (Some(v), true) = (r.score_value, time_events.contains(&r.event_id)) {
+                r.score_text = crate::core::scoring::format_time(v);
+            }
+        }
         d.next_event_id = j.get_i64("next_event_id").unwrap_or(1);
         d.next_student_id = j.get_i64("next_student_id").unwrap_or(1);
         d.next_reg_id = j.get_i64("next_reg_id").unwrap_or(1);
@@ -303,7 +310,7 @@ pub fn result_to_json(r: &DomainResult) -> Json {
 /// 全量导出（与 Python export_all 字段对齐，可直接互相导入）。
 pub fn export_all_json(d: &Data) -> Json {
     let mut o = d.to_json();
-    o.set("app", Json::s("同和中学校运会积分系统"));
+    o.set("app", Json::s("校运会积分系统"));
     o.set("exported_at", Json::s(now_string()));
     o
 }
@@ -315,193 +322,89 @@ pub fn export_all_json(d: &Data) -> Json {
 pub struct Store {
     pub db_path: PathBuf,
     pub data: Mutex<Data>,
-    /// v1.5.1：是否加密落盘（`--encrypt-data`）。默认 `false`。
-    pub encrypt: bool,
-    /// v1.5.1：加密种子（由 `--devkey` 派生）。`encrypt = true` 时必须为 Some。
-    pub seed: Option<String>,
-    /// v1.5.1：保险库**是否已实际武装**（密钥齐备并成功接管）。
-    /// 与 `encrypt` 的区别：自动探测到密文时会同时置真；
-    /// 而"用户没传 `--encrypt-data` 也没传 `--devkey`、只有个密文躺着"时
-    /// 两者都是 `false`，诊断页据此提示"需要密钥"。
-    pub vault_enabled: bool,
-    /// v1.5.1：是否探测到了密文文件但缺少可用密钥。
-    /// 用于诊断页给出准确提示（而不是笼统的"未启用"）。
-    pub vault_detected: bool,
 }
 
-/// v1.5.1：数据文件名（明文与密文共用同一基名，仅后缀不同）。
+/// 数据文件名。
 pub const DATA_FILE_NAME: &str = "sports_meet.json";
 
 impl Store {
     pub fn load(dir: &std::path::Path) -> Store {
-        // v1.5.1：初始不带密钥、不加密；`Core::new` 之后由 `main.rs`
-        // 调用 `store.enable_vault(...)` 注入。这样 `Store::load` 本身
-        // 无需知道密钥从哪来，保持模块职责单一。
         Store {
             db_path: dir.join(DATA_FILE_NAME),
             data: Mutex::new(Data::default()),
-            encrypt: false,
-            seed: None,
-            vault_enabled: false,
-            vault_detected: false,
         }
     }
 
-    /// v1.5.1：启用/关闭数据保险库。
-    ///
-    /// 返回 `true` 表示**确实启用了加密**（密钥齐备）。
-    /// `encrypt = true` 但 `seed = None` 时拒绝启用并返回 `false` ——
-    /// 宁可明文存储，也不能出现"以为加密了其实没加密"的假安全感。
-    pub fn enable_vault(&mut self, encrypt: bool, seed: Option<String>) -> bool {
-        if encrypt && seed.is_none() {
-            crate::log_warn!("store", "未提供密钥，数据加密未启用（按明文存储）");
-            self.encrypt = false;
-            self.seed = None;
-            self.vault_enabled = false;
-            return false;
-        }
-        self.encrypt = encrypt;
-        self.seed = seed;
-        self.vault_enabled = encrypt;
-        encrypt
-    }
-
-    /// 实际读取数据文件的字节（自动兼容明文 / 密文）。
-    fn read_db_bytes(&self) -> Result<Vec<u8>, String> {
-        crate::core::vault::read_auto(&self.db_path, self.seed.as_deref())
-            .map_err(|e| e.to_string())
-    }
-
-    /// v1.5.1：从磁盘载入数据（带保险库支持）。
+    /// 从磁盘载入数据。文件不存在 → 空库 + 预置项目；
+    /// 文件损坏 → 先把坏文件另存留底（不覆盖），再以空库启动。
     pub fn load_from_disk(&mut self, dir: &std::path::Path) {
         let db_path = dir.join(DATA_FILE_NAME);
-        let bytes = match self.read_db_bytes() {
+        self.db_path = db_path.clone();
+        let bytes = match fs::read(&db_path) {
             Ok(b) => b,
-            Err(e) => {
-                // 加密文件但没密钥 → 这是**必须让使用者看到**的错误，
-                // 不能像"文件不存在"那样静默降级为空库（那会看着像丢数据）。
-                if self.seed.is_some() {
-                    // 有密钥却解不开：密钥错误或文件损坏，必须报错
-                    crate::log_error!("store", "数据文件无法读取：{}", e);
-                } else if std::path::Path::new(&db_path).exists()
-                    || crate::core::vault::enc_path(&db_path).exists()
-                {
-                    // 文件确实存在但没有（或没有正确的）密钥。
-                    // 这里**刻意统一用 INFO**：如果"密钥错误"报 ERROR 而"没给密钥"
-                    // 报 INFO，就等于给爆破者开了一条反馈信道——他能分清
-                    // "猜错了"和"没猜"。保持同样的措辞，让两种情形不可区分，
-                    // 与 `License` 的静默降级原则一致（见 docs/12）。
-                    if self.vault_detected {
-                        crate::log_info!(
-                            "store",
-                            "检测到加密数据文件，但当前未提供可用密钥，暂以空数据启动；\
-                             若需读取原有数据，请用 --devkey 提供正确密钥"
-                        );
-                    } else {
-                        crate::log_error!(
-                            "store",
-                            "数据文件无法读取：{}（若该文件已加密，请用 --devkey 提供正确密钥）",
-                            e
-                        );
-                    }
-                } else {
-                    crate::log_info!("store", "数据文件不存在，以空库启动");
-                }
+            Err(_) => {
+                crate::log_info!("store", "数据文件不存在，以空库启动");
                 let mut d = Data::default();
                 seed_events(&mut d);
                 *self.data.lock_recover() = d;
-                self.db_path = db_path;
                 return;
             }
         };
-        let parsed = Json::parse(&String::from_utf8_lossy(&bytes))
-            .ok()
-            .and_then(|j| Data::from_json(&j));
-        match parsed {
+        // 兼容带 BOM 的文件（记事本另存时常见）
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim_start_matches('\u{feff}');
+        match Json::parse(text).ok().and_then(|j| Data::from_json(&j)) {
             Some(d) => {
                 crate::log_info!(
                     "store",
-                    "已加载数据：{}（项目 {} 个，学生 {} 人，成绩 {} 条）{}",
+                    "已加载数据：{}（项目 {} 个，学生 {} 人，成绩 {} 条）",
                     db_path.display(),
                     d.events.len(),
                     d.students.len(),
-                    d.results.len(),
-                    if self.encrypt { "（已解密）" } else { "" }
+                    d.results.len()
                 );
                 *self.data.lock_recover() = d;
             }
             None => {
-                crate::log_error!(
-                    "store",
-                    "数据文件解析失败，已回退为空库并预置项目：{}",
-                    db_path.display()
-                );
+                // 坏文件留底：否则下一次保存会把它覆盖，老师就再也找不回来了
+                if !bytes.is_empty() {
+                    let stamp = now_string().replace([' ', ':'], "-");
+                    let keep = db_path.with_extension(format!("damaged-{}.json", stamp));
+                    let _ = fs::copy(&db_path, &keep);
+                    crate::log_error!(
+                        "store",
+                        "数据文件解析失败，原文件已另存为 {}，以空库启动",
+                        keep.display()
+                    );
+                }
                 let mut d = Data::default();
                 seed_events(&mut d);
                 *self.data.lock_recover() = d;
             }
         }
-        self.db_path = db_path;
     }
 
-    /// 原子落盘：先写临时文件再改名。
-    ///
-    /// v1.2：写盘失败会记录 ERROR 日志（含路径与错误原因），
-    /// 便于事后定位磁盘满 / 权限不足等问题。
-    ///
-    /// v1.5.1：`encrypt = true` 时改为「加密 → 写临时文件 → 改名」，
-    /// 且**必须**走临时文件 + rename，否则写一半断电会留下半个密文块，
-    /// 下次启动整份数据都读不出来（MAC 校验必然失败）。
+    /// 原子落盘：先写临时文件、fsync，再改名。
     pub fn save(&self, d: &Data) -> Result<(), String> {
         if let Some(parent) = self.db_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let body = d.to_json().to_string_pretty();
-
-        // 加密模式：目标文件名带 .smev 后缀（避免被误当明文打开）
-        let (final_path, payload) = if self.encrypt {
-            let seed = self
-                .seed
-                .as_deref()
-                .ok_or_else(|| "加密已启用但密钥缺失".to_string())?;
-            (
-                crate::core::vault::enc_path(&self.db_path),
-                crate::core::vault::seal(seed, body.as_bytes()),
-            )
-        } else {
-            (self.db_path.clone(), body.clone().into_bytes())
-        };
-
-        let tmp = final_path.with_extension(if self.encrypt { "smev.tmp" } else { "tmp" });
+        let tmp = self.db_path.with_extension("tmp");
         let write = || -> std::io::Result<()> {
             let mut f = fs::File::create(&tmp)?;
-            f.write_all(&payload)?;
+            f.write_all(body.as_bytes())?;
             f.flush()?;
-            // fsync：确保 rename 之前数据真的落到盘上。
-            // 少了这一步，断电后可能出现"文件名换了但内容是空的"
-            // —— 比不加密还危险的数据损坏。
             f.sync_all()?;
             drop(f);
-            fs::rename(&tmp, &final_path)?;
+            fs::rename(&tmp, &self.db_path)?;
             Ok(())
         };
-        match write() {
-            Ok(()) => {
-                // 加密成功后清理同名明文，防止旧明文残留形成"隐蔽后门"
-                if self.encrypt {
-                    let _ = fs::remove_file(&self.db_path);
-                } else {
-                    // 切回明文时清理旧密文
-                    let _ = fs::remove_file(crate::core::vault::enc_path(&self.db_path));
-                }
-                Ok(())
-            }
-            Err(e) => {
-                let msg = format!("写入数据失败：{}", e);
-                crate::log_error!("store", "{}（目标 {}）", msg, final_path.display());
-                Err(msg)
-            }
-        }
+        write().map_err(|e| {
+            let msg = format!("写入数据失败：{}", e);
+            crate::log_error!("store", "{}（目标 {}）", msg, self.db_path.display());
+            msg
+        })
     }
 }
 
@@ -509,7 +412,7 @@ impl Store {
 /// （名称, 类别, 性别组, 是否集体, 计分单位, 校纪录）
 type EventPreset = (&'static str, &'static str, &'static str, bool, &'static str, Option<f64>);
 
-/// 预置项目（v1.9.7：改用同和中学 2026 年校运会实际项目与校纪录）。
+/// 预置项目：中学校运会常见项目（男女分开）。校纪录请各校在「项目管理」里按实际填写。
 ///
 /// 数据来源：学校在 v1.9.6 数据文件里维护的 26 个项目。相对上一版
 /// （21 个通用项目），这里按学校实际设置拆分了男女项目，并换上真实校纪录。
@@ -520,32 +423,42 @@ type EventPreset = (&'static str, &'static str, &'static str, bool, &'static str
 ///   · 摸高：单位「厘米」→「米」，纪录留空（原 55 是厘米口径）
 pub fn seed_events(d: &mut Data) {
     let presets: Vec<EventPreset> = vec![
+        // 行序与学校《得分表》一致：100 / 200 / 400 / 800·1000 / 接力 / 田赛
         ("男子100米", "径赛", "男子", false, "时间", Some(11.94)),
         ("女子100米", "径赛", "女子", false, "时间", Some(13.99)),
+        ("男子200米", "径赛", "男子", false, "时间", Some(25.49)),
+        ("女子200米", "径赛", "女子", false, "时间", Some(30.53)),
         ("男子400米", "径赛", "男子", false, "时间", Some(56.6)),
         ("女子400米", "径赛", "女子", false, "时间", Some(71.7)),
         ("男子1000米", "径赛", "男子", false, "时间", Some(176.0)),
         ("女子800米", "径赛", "女子", false, "时间", Some(172.94)),
-        ("男子200米", "径赛", "男子", false, "时间", Some(25.49)),
-        ("女子200米", "径赛", "女子", false, "时间", Some(30.53)),
-        ("男子跳远", "田赛", "男子", false, "米", Some(5.6)),
-        ("摸高", "田赛", "男子", false, "米", None),
-        ("立定三级蛙跳", "田赛", "通用", false, "米", Some(7.0)),
-        ("铅球", "田赛", "男子", false, "米", None),
-        ("男子跳高", "田赛", "男子", false, "米", Some(1.61)),
-        ("男子实心球", "田赛", "通用", false, "米", Some(14.72)),
-        ("投掷沙包", "田赛", "通用", false, "米", Some(12.0)),
-        ("引体向上", "田赛", "男子", false, "个", Some(18.0)),
-        ("仰卧起坐", "田赛", "女子", false, "个", Some(40.0)),
-        ("男子跳绳", "田赛", "男子", false, "个", Some(274.0)),
-        ("女子跳绳", "田赛", "女子", false, "个", Some(250.0)),
         ("男子4×100米接力", "径赛", "男子", true, "时间", Some(50.68)),
         ("女子4×100米接力", "径赛", "女子", true, "时间", Some(59.94)),
-        ("女子实心球", "田赛", "女子", false, "米", Some(9.6)),
-        ("女子跳高", "田赛", "女子", false, "米", Some(1.3)),
+        ("男子跳远", "田赛", "男子", false, "米", Some(5.6)),
         ("女子跳远", "田赛", "女子", false, "米", Some(4.32)),
+        // v2.0：以下三项原为「通用」——男女混在一起排名。学校成绩公布表是男女分开
+        // 公布、分开计分的，故拆成男女两项（纪录沿用原值，请按校方纪录核对）。
+        ("男子立定三级蛙跳", "田赛", "男子", false, "米", Some(7.0)),
+        ("女子立定三级蛙跳", "田赛", "女子", false, "米", None),
+        // 校纪录以学校记录为准：学校《得分表》里 16.05 米没算破纪录，旧预置 14.72 不可信，留空待填
+        ("男子实心球", "田赛", "男子", false, "米", None),
+        ("女子实心球", "田赛", "女子", false, "米", Some(9.6)),
+        ("男子跳绳", "田赛", "男子", false, "个", Some(274.0)),
+        ("女子跳绳", "田赛", "女子", false, "个", Some(250.0)),
+        // 学校《得分表》：26 个记「7+7 破纪录」、25 个不算 → 纪录为 25 个（旧预置 18 会让所有人都破纪录）
+        ("引体向上", "田赛", "男子", false, "个", Some(25.0)),
+        // 学校《得分表》里 55 个没算破纪录，旧预置 40 不可信，留空待填
+        ("仰卧起坐", "田赛", "女子", false, "个", None),
+        ("男子投掷沙包", "田赛", "男子", false, "米", Some(12.0)),
+        ("女子投掷沙包", "田赛", "女子", false, "米", None),
+        // 摸高：学校表里写厘米（如 321），按「个」整数口径录入即可正确排名
+        ("男子摸高", "田赛", "男子", false, "个", None),
+        ("女子摸高", "田赛", "女子", false, "个", None),
+        ("男子跳高", "田赛", "男子", false, "米", Some(1.61)),
+        ("女子跳高", "田赛", "女子", false, "米", Some(1.3)),
         ("男子三级跳远", "田赛", "男子", false, "米", Some(12.2)),
         ("女子三级跳远", "田赛", "女子", false, "米", Some(8.89)),
+        ("铅球", "田赛", "男子", false, "米", None),
     ];
     for (name, category, gender, is_team, unit, record) in presets {
         d.events.push(Event {
@@ -641,9 +554,6 @@ mod tests {
         let d = tmpdir("init");
         let s = Store::load(&d);
         assert_eq!(s.db_path, d.join(DATA_FILE_NAME));
-        assert!(!s.encrypt, "默认不加密");
-        assert!(s.seed.is_none());
-        assert!(!s.vault_enabled);
         // 数据为空（不含预置项目——预置由 api 层决定，store 不管策略）
         assert_eq!(s.data.lock_recover().events.len(), 0);
         let _ = fs::remove_dir_all(&d);
@@ -664,12 +574,7 @@ mod tests {
         let s = Store::load(&d);
         s.save(&data).expect("保存应成功");
 
-        // 校验确实生成了明文文件（未加密时不应该出现 .smev）
-        assert!(s.db_path.exists(), "明文数据文件应存在");
-        assert!(
-            !crate::core::vault::enc_path(&s.db_path).exists(),
-            "未加密时不应产生密文文件"
-        );
+        assert!(s.db_path.exists(), "数据文件应存在");
 
         // 重新加载（新 Store 实例，完全从磁盘读）
         let mut s2 = Store::load(&d);
@@ -772,155 +677,6 @@ mod tests {
             expect.events.len(),
             "空文件应回退到预置项目库"
         );
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    /// `enable_vault(true, None)` 必须**拒绝**启用 —— 不允许"以为加密了其实没加密"。
-    #[test]
-    fn enable_vault_refuses_encrypt_without_seed() {
-        let d = tmpdir("vault_refuse");
-        let mut s = Store::load(&d);
-
-        let enabled = s.enable_vault(true, None);
-        assert!(!enabled, "无密钥时必须拒绝启用加密");
-        assert!(!s.encrypt, "encrypt 应被强制关回 false");
-        assert!(s.seed.is_none());
-        assert!(!s.vault_enabled);
-
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    /// `enable_vault(true, Some(seed))` 应真正启用。
-    #[test]
-    fn enable_vault_with_seed_arms_the_vault() {
-        let d = tmpdir("vault_on");
-        let mut s = Store::load(&d);
-
-        let enabled = s.enable_vault(true, Some("secret-seed".into()));
-        assert!(enabled);
-        assert!(s.encrypt);
-        assert!(s.vault_enabled);
-        assert_eq!(s.seed.as_deref(), Some("secret-seed"));
-
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    /// **加密往返**：加密保存 → 新实例加载 → 数据一致，且明文文件被清理。
-    ///
-    /// 这条覆盖 v1.5.1 加的加密链路在 store 层的行为（vault.rs 只测了
-    /// 编解码本身，没测"store 是否正确地选文件、清另一份"）。
-    #[test]
-    fn encrypted_save_and_load_roundtrip() {
-        let d = tmpdir("enc_roundtrip");
-
-        let mut data = Data::default();
-        seed_events(&mut data);
-        data.settings.class_count = 41;
-        let n = data.events.len();
-
-        // 保存（加密）
-        let mut saver = Store::load(&d);
-        saver.enable_vault(true, Some("k1".into()));
-        saver.save(&data).expect("加密保存应成功");
-
-        // 密文应存在，明文应被清理（防"隐蔽后门"）
-        let enc = crate::core::vault::enc_path(&saver.db_path);
-        assert!(enc.exists(), "应生成密文文件 {}", enc.display());
-        assert!(
-            !saver.db_path.exists(),
-            "加密后不应残留明文数据文件"
-        );
-
-        // 加载：新实例 + 同密钥
-        let mut loader = Store::load(&d);
-        loader.enable_vault(true, Some("k1".into()));
-        loader.load_from_disk(&d);
-        let back = loader.data.lock_recover();
-        assert_eq!(back.events.len(), n, "加密往返后项目数应一致");
-        assert_eq!(back.settings.class_count, 41, "加密往返后设置应一致");
-
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    /// 用**错误密钥**加载加密数据时，必须**放弃**而不是解出乱码。
-    ///
-    /// 这是加密的底线：MAC 校验失败就宁可空手而归，绝不返回损坏/伪造内容。
-    ///
-    /// # 断言写法说明（第一版这里是错的，值得记下）
-    ///
-    /// 初版断言是 `assert_ne!(got, data.events.len())` —— 用"条数不同"
-    /// 来证明"没解出正确数据"。但**回退路径本身也会预置一批项目**，
-    /// 若自定义数据条数恰好相同（如 17），`17 != 17` 失败：
-    /// 一个**正确的实现**被一个**写了等价类陷阱的断言语**判为失败。
-    ///
-    /// 正确做法是断言**内容**而非**数量**——用一个预置库里不存在的
-    /// 标记值来区分"真实数据"与"回退预置数据"。
-    /// （v1.9.0 补：末条的数量断言同样不写死，与 `seed_events()`
-    /// 的产出比——预置库从 17 扩到 21 时它红过。）
-    #[test]
-    fn encrypted_load_with_wrong_seed_discards_data_instead_of_garbling() {
-        let d = tmpdir("enc_wrong");
-
-        // 造一份**与预置库可区分**的数据：清空后只放一个自定义项目
-        let mut data = Data::default();
-        data.events.clear();
-        data.events.push(Event {
-            id: 1,
-            name: "绝密测试项目".into(),
-            category: "田赛".into(),
-            gender: "通用".into(),
-            grade: "全部".into(),
-            is_team: false,
-            unit: "米".into(),
-            record: None,
-        });
-        data.next_event_id = 2;
-
-        let mut saver = Store::load(&d);
-        saver.enable_vault(true, Some("correct-key".into()));
-        saver.save(&data).expect("加密保存应成功");
-
-        // 正确密钥：应读出"绝密测试项目"
-        let mut ok = Store::load(&d);
-        ok.enable_vault(true, Some("correct-key".into()));
-        ok.load_from_disk(&d);
-        assert_eq!(
-            ok.data.lock_recover().events.len(),
-            1,
-            "正确密钥应读出 1 条自定义数据"
-        );
-        assert_eq!(
-            ok.data.lock_recover().events[0].name,
-            "绝密测试项目",
-            "正确密钥应读出真实内容"
-        );
-
-        // 错误密钥：不应 panic，且**不能出现那个自定义项目**
-        let mut bad = Store::load(&d);
-        bad.enable_vault(true, Some("WRONG-KEY".into()));
-        bad.load_from_disk(&d);
-        let names: Vec<String> = bad
-            .data
-            .lock_recover()
-            .events
-            .iter()
-            .map(|e| e.name.clone())
-            .collect();
-        assert!(
-            !names.iter().any(|n| n == "绝密测试项目"),
-            "错误密钥绝不能解出真实数据，实际读到：{:?}",
-            names
-        );
-        // 回退到预置库（可区分于"空"）：说明是走了明确的失败分支
-        let mut expect = Data::default();
-        seed_events(&mut expect);
-        assert_eq!(
-            names.len(),
-            expect.events.len(),
-            "错误密钥应回退到预置库，实际：{:?}",
-            names
-        );
-
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -4,6 +4,10 @@ use crate::core::json::Json;
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// v2.0：学校名称（首次进入系统时填写），用于公布表标题等；空 = 不显示
+    pub school_name: String,
+    /// v2.0：是否已完成首次设置。新建的数据为 false；旧版数据文件视为已设置。
+    pub setup_done: bool,
     pub grades: Vec<String>,
     pub class_count: i64,
     pub max_individual: i64,
@@ -20,6 +24,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            school_name: String::new(),
+            setup_done: false,
             grades: vec!["初一".into(), "初二".into(), "初三".into()],
             class_count: 20,
             max_individual: 2,
@@ -37,6 +43,8 @@ impl Settings {
     pub fn to_json(&self) -> crate::core::json::Json {
         use crate::core::json::Json;
         let mut o = Json::obj();
+        o.set("school_name", Json::s(self.school_name.clone()));
+        o.set("setup_done", Json::Bool(self.setup_done));
         o.set("grades", Json::arr(self.grades.iter().map(|g| Json::s(g.clone()))));
         o.set("class_count", Json::Int(self.class_count));
         o.set("max_individual", Json::Int(self.max_individual));
@@ -52,6 +60,9 @@ impl Settings {
     pub fn from_json(j: Option<&crate::core::json::Json>) -> Option<Settings> {
         let j = j?;
         let mut s = Settings::default();
+        s.school_name = j.get_str("school_name").unwrap_or("").trim().to_string();
+        // 旧版数据文件没有这个字段：已经在用的库不再弹首次设置
+        s.setup_done = j.get("setup_done").and_then(|v| v.as_bool()).unwrap_or(true);
         if let Some(Json::Arr(arr)) = j.get("grades") {
             let grades: Vec<String> = arr
                 .iter()

@@ -1,21 +1,20 @@
 @echo off
-chcp 65001 >nul
+chcp 936 >nul
 rem ============================================================
-rem  åŒå’Œä¸­å­¦æ ¡è¿ä¼šç§¯åˆ†ç³»ç»Ÿ v1.5 - å¸è½½è„šæœ¬
-rem  ç”¨æ³•: uninstall.bat [å®‰è£…ç›®å½•]ï¼ˆé»˜è®¤ %LOCALAPPDATA%\SportsMeetï¼‰
-rem  æ³¨æ„ï¼šå¸è½½ä¸ä¼šåˆ é™¤ data æ•°æ®ç›®å½•ï¼Œå¦‚éœ€æ¸…ç©ºè¯·æ‰‹åŠ¨åˆ é™¤ã€‚
+rem  Ğ£ÔË»á»ı·ÖÏµÍ³ v2.0 - Ğ¶ÔØ½Å±¾
+rem  ÓÃ·¨£ºuninstall.bat [°²×°Ä¿Â¼]£¨Ä¬ÈÏ %LOCALAPPDATA%\SportsMeet£©
+rem  Ğ¶ÔØ²»»áÉ¾³ı data Êı¾İÄ¿Â¼£¬ÈçĞèÇå¿ÕÇëÊÖ¶¯É¾³ı¡£
 rem ============================================================
 set "TARGET=%~1"
 if "%TARGET%"=="" set "TARGET=%LOCALAPPDATA%\SportsMeet"
-
-echo å°†å¸è½½ "%TARGET%"ï¼ˆæ•°æ®ç›®å½• data ä¿ç•™ï¼‰ã€‚
-set /p CONF=ç¡®è®¤ç»§ç»­ï¼Ÿ(y/N):
+echo ½«Ğ¶ÔØ "%TARGET%"£¨Êı¾İÄ¿Â¼ data ±£Áô£©¡£
+set /p CONF=È·ÈÏ¼ÌĞø£¿(y/N):
 if /i not "%CONF%"=="y" exit /b 0
-
-del "%TARGET%\åŒå’Œä¸­å­¦æ ¡è¿ä¼šç§¯åˆ†ç³»ç»Ÿ.exe" 2>nul
-rmdir /s /q "%TARGET%\web" 2>nul
-del "%TARGET%\config.json" 2>nul
-del "%LOCALAPPDATA%\..\Desktop\åŒå’Œè¿åŠ¨ä¼šç§¯åˆ†ç³»ç»Ÿ.lnk" 2>nul
-powershell -NoProfile -Command "Remove-Item -Path ([Environment]::GetFolderPath('Desktop') + '\åŒå’Œè¿åŠ¨ä¼šç§¯åˆ†ç³»ç»Ÿ.lnk') -ErrorAction SilentlyContinue" >nul 2>&1
-echo å¸è½½å®Œæˆã€‚æ•°æ®ä¿ç•™åœ¨ "%TARGET%\data"ã€‚
+del "%TARGET%\sports-meet.exe" 2>nul
+del "%TARGET%\Æô¶¯.bat" 2>nul
+del "%TARGET%\¾ÖÓòÍø¹²ÏíÆô¶¯.bat" 2>nul
+del "%TARGET%\·ÅĞĞ·À»ğÇ½¶Ë¿Ú£¨¹ÜÀíÔ±ÔËĞĞ£©.bat" 2>nul
+del "%TARGET%\Ê¹ÓÃËµÃ÷.txt" 2>nul
+powershell -NoProfile -Command "Remove-Item -Path ([Environment]::GetFolderPath('Desktop') + '\Ğ£ÔË»á»ı·ÖÏµÍ³.lnk') -ErrorAction SilentlyContinue" >nul 2>&1
+echo Ğ¶ÔØÍê³É¡£Êı¾İ±£ÁôÔÚ "%TARGET%\data"£¬ÅäÖÃ±£ÁôÔÚ config.json¡£
 pause

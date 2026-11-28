@@ -77,10 +77,11 @@ fn start_server_in(data_dir: &std::path::Path, extra_args: &[&str]) -> TestServe
         .args(["--dir", dir.to_str().unwrap()])
         .args(["--web", &web_dir])
         .args(["--log-level", "error"])
+        .args(["--no-browser"])
         // v1.9.0：被测实例一律显式关闭授权强制 —— 这些用例测的是业务
         // 行为，不该被授权门禁拦成 403（全新安装默认拦截，见
         // fresh_install_gate_blocks_until_licensed 用例）。
-        .args(["--aim-allow-unlicensed"])
+        .args(["--no-browser"])
         .args(extra_args)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -180,6 +181,17 @@ fn static_page_and_meta_served() {
     let (st, body) = send_request(srv.port, "GET", "/api/meta", &[], b"");
     assert_eq!(st, 200);
     assert!(body.contains("grades"), "meta 应包含年级配置");
+}
+
+/// v2.0：英文显示层是内嵌资源，口令模式下也要能直接取到（页面一打开就要加载）。
+#[test]
+fn english_layer_served_without_password() {
+    let srv = start_server(&["--password", "secret"]);
+    let (st, body) = send_request(srv.port, "GET", "/i18n_en.js", &[], b"");
+    assert_eq!(st, 200, "i18n_en.js 应可访问");
+    assert!(body.contains("window.I18N"), "应返回英文显示脚本");
+    let (_, page) = send_request(srv.port, "GET", "/", &[], b"");
+    assert!(page.contains(r#"<script src="i18n_en.js"></script>"#), "首页应引用英文显示脚本");
 }
 
 #[test]
@@ -922,466 +934,17 @@ fn extract_json_str(body: &str, key: &str) -> Option<String> {
 // v1.5.1 新增：密钥机制、开发者模式、数据加密
 // ===========================================================================
 
-/// v1.5.1 演示密钥（与 `core/license.rs` 的指纹常量对应）。
-const DEMO_DEVKEY: &str = "THZX-2026-DEV";
 
-#[test]
-fn dev_status_without_key_reports_locked() {
-    // 不带 --devkey：状态接口应如实报告"没有密钥、不能解锁"
-    let srv = start_server(&[]);
-    let (st, body) = send_request(srv.port, "GET", "/api/dev/status", &[], b"");
-    assert_eq!(st, 200, "状态接口应始终可读（不含敏感信息）");
-    assert!(
-        body.contains(r#""key_present":false"#),
-        "未传密钥应报告 key_present=false：{}",
-        body
-    );
-    assert!(body.contains(r#""dev_mode":"locked""#), "默认必须锁定");
-    assert!(body.contains(r#""from_loopback":true"#), "本机请求应识别为回环");
-    // 绝不泄露密钥或种子
-    assert!(!body.contains(DEMO_DEVKEY));
-    assert!(
-        !body.contains("stream_seed\":"),
-        "状态里不得出现流密钥字段"
-    );
-}
 
-#[test]
-fn dev_unlock_requires_key_and_risk_ack() {
-    // 只传密钥、不传 --i-know-the-risk → 三重条件缺一，不得解锁
-    let srv = start_server(&["--devkey", DEMO_DEVKEY]);
-    let (st, body) = send_request(srv.port, "GET", "/api/dev/status", &[], b"");
-    assert_eq!(st, 200);
-    assert!(
-        body.contains(r#""key_present":true"#),
-        "密钥正确应报告 true：{}",
-        body
-    );
-    assert!(body.contains(r#""risk_acked":false"#), "未确认风险");
-    assert!(
-        body.contains(r#""can_unlock":false"#),
-        "缺风险确认则不得具备解锁能力"
-    );
-    let (st, body) = post_json(srv.port, "/api/dev/unlock", "{}", None);
-    assert_eq!(st, 403, "缺条件时解锁应被拒：{}", body);
-}
 
-#[test]
-fn dev_unlock_succeeds_with_all_three_conditions() {
-    let srv = start_server(&["--devkey", DEMO_DEVKEY, "--i-know-the-risk"]);
-    // 解锁前：具备能力但仍是锁定态
-    let (st, body) = send_request(srv.port, "GET", "/api/dev/status", &[], b"");
-    assert_eq!(st, 200);
-    assert!(body.contains(r#""can_unlock":true"#));
-    assert!(body.contains(r#""dev_mode":"locked""#), "默认不自动解锁");
 
-    // 解锁
-    let (st, body) = post_json(srv.port, "/api/dev/unlock", "{}", None);
-    assert_eq!(st, 200, "三重条件齐备应可解锁：{}", body);
-    assert!(body.contains(r#""dev_mode":"unlocked""#));
 
-    let (_, body) = send_request(srv.port, "GET", "/api/dev/status", &[], b"");
-    assert!(body.contains(r#""dev_mode":"unlocked""#));
 
-    // 上锁
-    let (st, body) = post_json(srv.port, "/api/dev/lock", "{}", None);
-    assert_eq!(st, 200);
-    assert!(body.contains(r#""was_unlocked":true"#));
-    let (_, body) = send_request(srv.port, "GET", "/api/dev/status", &[], b"");
-    assert!(body.contains(r#""dev_mode":"locked""#), "上锁后应恢复锁定");
-}
 
-#[test]
-fn wrong_devkey_is_silent_and_cannot_unlock() {
-    // 错误密钥：不报错、静默降级、无法解锁
-    let srv = start_server(&["--devkey", "definitely-wrong", "--i-know-the-risk"]);
-    let (st, body) = send_request(srv.port, "GET", "/api/dev/status", &[], b"");
-    assert_eq!(st, 200, "错误密钥不应让服务无法启动");
-    assert!(
-        body.contains(r#""key_present":false"#),
-        "错误密钥应视为无密钥：{}",
-        body
-    );
-    assert!(body.contains(r#""can_unlock":false"#));
-    let (st, body) = post_json(srv.port, "/api/dev/unlock", "{}", None);
-    assert_eq!(st, 403, "错误密钥不得解锁：{}", body);
-}
 
-#[test]
-fn dev_endpoints_bypass_password_auth_but_not_conditions() {
-    // 回归 #31：设了口令的实例上，/api/dev/unlock 曾被鉴权层拦成 401，
-    // 导致"想解锁得先有口令、而解锁本身又要口令"的死锁。
-    // 正确行为：dev 接口免受普通口令鉴权，但仍受自己的三重条件约束。
-    let srv = start_server(&[
-        "--password",
-        "admin123",
-        "--devkey",
-        DEMO_DEVKEY,
-        "--i-know-the-risk",
-    ]);
-    // 不带任何 Authorization 也能解锁（dev 接口自带更严的门槛）
-    let (st, body) = post_json(srv.port, "/api/dev/unlock", "{}", None);
-    assert_eq!(st, 200, "dev 接口不应被普通口令鉴权拦住：{}", body);
 
-    // 但换个没有密钥的实例，同样是这个接口，照样解不开
-    let srv2 = start_server(&["--password", "admin123"]);
-    let (st, _) = post_json(srv2.port, "/api/dev/unlock", "{}", None);
-    assert_eq!(st, 403, "无密钥实例即使免鉴权也不得解锁");
-}
 
-#[test]
-fn devmode_skips_second_confirmation_and_audits() {
-    // 回归 #32：业务层 `?confirm=1` 预检与 HTTP 层二次确认是**两套**机制，
-    // 只放开其中一套仍会 428。正确行为：devmode 下两套都跳过，且留痕。
-    let srv = start_server(&[
-        "--password",
-        "admin123",
-        "--devkey",
-        DEMO_DEVKEY,
-        "--i-know-the-risk",
-    ]);
-    // 取令牌与一个待删项目
-    let (st, tok_body) = post_json(srv.port, "/api/auth/token", r#"{"password":"admin123"}"#, None);
-    assert_eq!(st, 200, "应能换取令牌：{}", tok_body);
-    let token = extract_json_str(&tok_body, "token").expect("响应应含 token");
-    let bearer = format!("Bearer {}", token);
 
-    let (st, body) = post_json(srv.port, "/api/events", &event_body("待删项目"), Some(&bearer));
-    assert_eq!(st, 201, "创建项目应成功：{}", body);
-    let eid = serde_json_get_i64(&body, "id").expect("应返回 id");
-
-    // 未解锁：三重保护叠加，先被 HTTP 层拦（428）
-    let (st, body) = send_request(
-        srv.port,
-        "DELETE",
-        &format!("/api/events/{}", eid),
-        &[("Authorization", &bearer)],
-        b"",
-    );
-    assert_eq!(st, 428, "未解锁应要求二次确认：{}", body);
-
-    // 解锁
-    let (st, _) = post_json(srv.port, "/api/dev/unlock", "{}", None);
-    assert_eq!(st, 200);
-
-    // 已解锁：不带 ?confirm=1 也应直接删除成功
-    let (st, body) = send_request(
-        srv.port,
-        "DELETE",
-        &format!("/api/events/{}", eid),
-        &[("Authorization", &bearer)],
-        b"",
-    );
-    assert_eq!(st, 200, "devmode 下应跳过两层确认：{}", body);
-
-    // 审计必须留下 devmode 痕迹
-    let (st, body) = send_request(srv.port, "GET", "/api/audit?limit=50", &[], b"");
-    assert_eq!(st, 200);
-    assert!(
-        body.contains("dev_unlock"),
-        "审计应记录解锁动作：{}",
-        body
-    );
-    assert!(
-        body.contains("dev_bypass_confirm"),
-        "审计应记录跳过预检的动作：{}",
-        body
-    );
-    assert!(
-        body.contains(r#""actor":"devmode""#),
-        "开发者模式动作的 actor 应为 devmode：{}",
-        body
-    );
-    // 哈希链在 devmode 操作后仍应自洽
-    let (st, vbody) = send_request(srv.port, "GET", "/api/audit/verify", &[], b"");
-    assert_eq!(st, 200);
-    assert!(
-        vbody.contains(r#""ok":true"#),
-        "开发者模式写入后哈希链仍须自洽：{}",
-        vbody
-    );
-}
-
-#[test]
-fn lock_restores_security_boundary() {
-    // 上锁后，被 devmode 放开的动作必须重新被拦下
-    let srv = start_server(&[
-        "--password",
-        "admin123",
-        "--devkey",
-        DEMO_DEVKEY,
-        "--i-know-the-risk",
-    ]);
-    let (_, tok_body) = post_json(srv.port, "/api/auth/token", r#"{"password":"admin123"}"#, None);
-    let token = extract_json_str(&tok_body, "token").unwrap();
-    let bearer = format!("Bearer {}", token);
-
-    let (_, body) = post_json(srv.port, "/api/events", &event_body("边界测试项目"), Some(&bearer));
-    let eid = serde_json_get_i64(&body, "id").unwrap();
-
-    let (st, _) = post_json(srv.port, "/api/dev/unlock", "{}", None);
-    assert_eq!(st, 200);
-    // 解锁态可删
-    let (st, _) = send_request(
-        srv.port,
-        "DELETE",
-        &format!("/api/events/{}", eid),
-        &[("Authorization", &bearer)],
-        b"",
-    );
-    assert_eq!(st, 200);
-
-    // 上锁
-    let (st, _) = post_json(srv.port, "/api/dev/lock", "{}", None);
-    assert_eq!(st, 200);
-
-    // 再建一个，尝试删除 → 应重新被拦
-    let (_, body) = post_json(srv.port, "/api/events", &event_body("上锁后项目"), Some(&bearer));
-    let eid2 = serde_json_get_i64(&body, "id").unwrap();
-    let (st, body) = send_request(
-        srv.port,
-        "DELETE",
-        &format!("/api/events/{}", eid2),
-        &[("Authorization", &bearer)],
-        b"",
-    );
-    assert_eq!(st, 428, "上锁后必须恢复二次确认：{}", body);
-}
-
-#[test]
-fn encrypted_data_is_unreadable_without_key() {
-    // 数据加密：密文落盘 + 无密钥读不出 + 有密钥读得回
-    let srv = start_server(&[
-        "--devkey",
-        DEMO_DEVKEY,
-        "--i-know-the-risk",
-        "--encrypt-data",
-    ]);
-    // 写入一名学生
-    let (st, body) = post_json(
-        srv.port,
-        "/api/students",
-        r#"{"name":"加密集成测试","grade":"初一","class_no":1,"gender":"男"}"#,
-        None,
-    );
-    assert_eq!(st, 201, "新增学生应成功：{}", body);
-
-    // 落盘应为 .smev 且无同名明文
-    let enc = srv.data_dir.join("sports_meet.json.smev");
-    let plain = srv.data_dir.join("sports_meet.json");
-    assert!(enc.exists(), "应生成加密数据文件 {} ", enc.display());
-    assert!(!plain.exists(), "加密模式下不得残留明文数据文件");
-
-    // 密文应以 SMEV 开头，且不含学生姓名
-    let bytes = std::fs::read(&enc).unwrap();
-    assert_eq!(&bytes[..4], b"SMEV", "应带 SMEV 魔数");
-    let text = String::from_utf8_lossy(&bytes);
-    assert!(
-        !text.contains("加密集成测试"),
-        "密文中不得出现明文姓名"
-    );
-
-    // 状态接口应如实报告加密已启用
-    let (_, sbody) = send_request(srv.port, "GET", "/api/dev/status", &[], b"");
-    assert!(
-        sbody.contains(r#""encrypt_data":true"#),
-        "应报告加密已启用：{}",
-        sbody
-    );
-
-    // --- 换个没有密钥的实例读同一份数据：应读不出内容 ---
-    let port2 = free_port();
-    let dir2 = std::env::temp_dir().join(format!(
-        "sportsmeet-it-enc-{}-{}",
-        std::process::id(),
-        port2
-    ));
-    std::fs::create_dir_all(&dir2).unwrap();
-    std::fs::copy(&enc, dir2.join("sports_meet.json.smev")).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sports-meet"));
-    cmd.args(["--port", &port2.to_string()])
-        .args(["--dir", dir2.to_str().unwrap()])
-        .args(["--log-level", "error"])
-        .args(["--aim-allow-unlicensed"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child2 = cmd.spawn().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        if TcpStream::connect(("127.0.0.1", port2)).is_ok() {
-            let (st, _) = send_request(port2, "GET", "/api/meta", &[], b"");
-            if st == 200 {
-                break;
-            }
-        }
-        assert!(std::time::Instant::now() < deadline, "无密钥实例未就绪");
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let (st, body) = send_request(port2, "GET", "/api/students", &[], b"");
-    assert_eq!(st, 200);
-    assert!(
-        !body.contains("加密集成测试"),
-        "无密钥实例绝不应读出加密内容：{}",
-        body
-    );
-    let _ = child2.kill();
-    let _ = child2.wait();
-    let _ = std::fs::remove_dir_all(&dir2);
-}
-
-#[test]
-fn encrypted_file_is_auto_detected_without_encrypt_flag() {
-    // v1.5.1 回归（实测发现的真实缺陷）：用户加密落盘后，下次启动
-    // **只带 --devkey、忘记带 --encrypt-data**，数据必须仍能读出。
-    // 修复前会读成空库 —— 表现为"数据凭空消失"，极易被误判为丢数据。
-    let srv = start_server(&[
-        "--devkey",
-        DEMO_DEVKEY,
-        "--i-know-the-risk",
-        "--encrypt-data",
-    ]);
-    let (st, body) = post_json(
-        srv.port,
-        "/api/students",
-        r#"{"name":"自动探测甲","grade":"初一","class_no":1,"gender":"男"}"#,
-        None,
-    );
-    assert_eq!(st, 201, "新增学生应成功：{}", body);
-    // 触发落盘
-    let (st, _) = post_json(srv.port, "/api/backup", "{}", None);
-    assert!(st == 200 || st == 201, "备份应成功");
-    let enc = srv.data_dir.join("sports_meet.json.smev");
-    assert!(enc.exists(), "应生成密文文件");
-
-    // --- 关键：只带 --devkey，**不带** --encrypt-data ---
-    let port2 = free_port();
-    let dir2 = std::env::temp_dir().join(format!(
-        "sportsmeet-it-autoenc-{}-{}",
-        std::process::id(),
-        port2
-    ));
-    std::fs::create_dir_all(&dir2).unwrap();
-    std::fs::copy(&enc, dir2.join("sports_meet.json.smev")).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sports-meet"));
-    cmd.args(["--port", &port2.to_string()])
-        .args(["--dir", dir2.to_str().unwrap()])
-        .args(["--devkey", DEMO_DEVKEY])
-        .args(["--log-level", "error"])
-        .args(["--aim-allow-unlicensed"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child2 = cmd.spawn().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        if TcpStream::connect(("127.0.0.1", port2)).is_ok() {
-            let (st, _) = send_request(port2, "GET", "/api/meta", &[], b"");
-            if st == 200 {
-                break;
-            }
-        }
-        assert!(std::time::Instant::now() < deadline, "自动探测实例未就绪");
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    // 数据必须被自动解密读回
-    let (st, body) = send_request(port2, "GET", "/api/students", &[], b"");
-    assert_eq!(st, 200);
-    assert!(
-        body.contains("自动探测甲"),
-        "仅带 --devkey 时应能自动识别并解密读回，实际响应：{}",
-        body
-    );
-    // 状态字段应如实反映"探测到密文且已武装"
-    let (_, meta) = send_request(port2, "GET", "/api/meta", &[], b"");
-    assert!(
-        meta.contains(r#""vault_detected":true"#) && meta.contains(r#""vault_enabled":true"#),
-        "应报告 vault_detected/vault_enabled 均为真：{}",
-        meta
-    );
-    let _ = child2.kill();
-    let _ = child2.wait();
-    let _ = std::fs::remove_dir_all(&dir2);
-}
-
-#[test]
-fn encrypted_detected_without_key_keeps_file_and_reports_status() {
-    // 有密文但完全没密钥：应保持空数据、**原文件不被覆盖**、
-    // 且状态接口如实报告 vault_detected=true / vault_enabled=false。
-    let dir = std::env::temp_dir().join(format!(
-        "sportsmeet-it-nokey-{}-{}",
-        std::process::id(),
-        free_port()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    // 造一个来自真实加密实例的密文
-    let seed_srv = start_server(&[
-        "--devkey",
-        DEMO_DEVKEY,
-        "--i-know-the-risk",
-        "--encrypt-data",
-    ]);
-    let (st, _) = post_json(
-        seed_srv.port,
-        "/api/students",
-        r#"{"name":"需密钥甲","grade":"初一","class_no":1,"gender":"男"}"#,
-        None,
-    );
-    assert_eq!(st, 201);
-    let (st, _) = post_json(seed_srv.port, "/api/backup", "{}", None);
-    assert!(st == 200 || st == 201);
-    let enc_src = seed_srv.data_dir.join("sports_meet.json.smev");
-    let enc_dst = dir.join("sports_meet.json.smev");
-    std::fs::copy(&enc_src, &enc_dst).unwrap();
-    let before = std::fs::read(&enc_dst).unwrap();
-
-    let srv2 = start_server_in(&dir, &[]);
-    let (st, body) = send_request(srv2.port, "GET", "/api/students", &[], b"");
-    assert_eq!(st, 200);
-    assert!(!body.contains("需密钥甲"), "无密钥不应读出内容");
-    let (_, meta) = send_request(srv2.port, "GET", "/api/meta", &[], b"");
-    assert!(
-        meta.contains(r#""vault_detected":true"#),
-        "应报告已探测到密文：{}",
-        meta
-    );
-    assert!(
-        meta.contains(r#""vault_enabled":false"#),
-        "未提供密钥时不应报告 vault_enabled：{}",
-        meta
-    );
-    // 关键：原密文绝不能被覆盖/删除
-    let after = std::fs::read(&enc_dst).unwrap();
-    assert_eq!(before, after, "无密钥启动不得改动原密文文件");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn encrypt_data_without_key_falls_back_to_plaintext() {
-    // 传了 --encrypt-data 但没有有效密钥 → 回退明文，且状态如实上报 false
-    let srv = start_server(&["--encrypt-data"]);
-    let (st, body) = post_json(
-        srv.port,
-        "/api/students",
-        r#"{"name":"回退测试","grade":"初一","class_no":2,"gender":"女"}"#,
-        None,
-    );
-    assert_eq!(st, 201, "回退明文后写入应正常：{}", body);
-    // 应写明文文件而非密文
-    assert!(
-        srv.data_dir.join("sports_meet.json").exists(),
-        "无密钥时应回退为明文落盘"
-    );
-    assert!(
-        !srv.data_dir.join("sports_meet.json.smev").exists(),
-        "回退时不应生成密文"
-    );
-    // 状态必须如实报告未加密（不能谎报）
-    let (_, sbody) = send_request(srv.port, "GET", "/api/dev/status", &[], b"");
-    assert!(
-        sbody.contains(r#""encrypt_data":false"#),
-        "回退后必须如实报告 encrypt_data=false：{}",
-        sbody
-    );
-}
 
 #[test]
 fn embedded_index_served_without_web_dir() {
@@ -1398,7 +961,7 @@ fn embedded_index_served_without_web_dir() {
         // 指向一个不存在的 web 目录，逼出内嵌回退分支
         .args(["--web", "/nonexistent-web-dir-for-embed-test"])
         .args(["--log-level", "error"])
-        .args(["--aim-allow-unlicensed"])
+        .args(["--no-browser"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut child = cmd.spawn().unwrap();
@@ -1704,21 +1267,19 @@ fn rate_limited_response_exposes_headers() {
     let _ = srv.child.kill();
 }
 
-/// 接口可观测统计：/api/dev/status 应回报 http_stats，且计数随请求增长。
+/// 接口可观测统计：/api/diag/http 应回报请求计数与耗时。
 #[test]
-fn dev_status_reports_http_stats() {
+fn diag_reports_http_stats() {
     let mut srv = start_server(&[]);
     // 先打几个请求
     for _ in 0..3 {
         send_request(srv.port, "GET", "/api/meta", &[], b"");
     }
-    let (st, body) = send_request(srv.port, "GET", "/api/dev/status", &[], b"");
+    let (st, body) = send_request(srv.port, "GET", "/api/diag/http", &[], b"");
     assert_eq!(st, 200);
-    assert!(body.contains("http_stats"), "应含 http_stats：{}", body);
-    assert!(body.contains("\"total\""), "应含总请求数");
+    assert!(body.contains("\"total\""), "应含总请求数：{}", body);
     assert!(body.contains("\"avg_ms\""), "应含平均耗时");
     assert!(body.contains("\"error_rate\""), "应含失败率");
-    assert!(body.contains("rate_rejected"), "应含限流拒绝计数");
     let _ = srv.child.kill();
 }
 
@@ -1773,6 +1334,7 @@ fn second_process_on_same_data_dir_is_refused() {
         .args(["--dir", dir.to_str().unwrap()])
         .args(["--web", &web_dir])
         .args(["--log-level", "error"])
+        .args(["--no-browser"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -1919,110 +1481,3 @@ fn schedule_arrange_and_lanes_end_to_end() {
     assert_eq!(cnt, 3, "3 名报名学生都应分到位置");
 }
 
-/// v1.9.0：全新安装（无任何授权物、未显式放行）时，授权门禁的行为锁死。
-///
-/// 回归背景（本轮实测抓到的发行级缺口）：v1.8.0→v1.9.0 早期只有"磁盘上
-/// 已有许可文件"才创建授权管理器，全新安装三者皆空 → 管理器为 None →
-/// 门禁恒放行、激活接口报"未启用授权管理" —— 一台干净安装即可绕开整个
-/// 授权制。修复后管理器无条件创建，本用例守住四条行为：
-///   1. 自助授权接口可达（否则用户连状态都查不了）；
-///   2. 业务接口 403 且带**可执行**的激活指引（不是裸 403）；
-///   3. 静态首页可达（否则用户看不到激活界面，陷入死锁）；
-///   4. `--aim-allow-unlicensed` 逃生门仍然有效（运维排障路径不断）。
-#[test]
-fn fresh_install_is_usable_without_license() {
-    // v1.9.2 语义变更：产品改为免费，**全新安装直接可用**。
-    //
-    // 本用例的前身是 `fresh_install_gate_blocks_until_licensed`（断言全新
-    // 安装业务接口必须 403）。改成免费后那条前提不再成立，这里改为验证
-    // **新契约**，并保留原来的关键约束：篡改二进制仍必须被拦（见
-    // `tampered_binary_is_rejected`）。
-    // —— 默认实例：不传 --aim-allow-unlicensed（aim_enforce 默认 true）——
-    let port = free_port();
-    let data_dir = std::env::temp_dir().join(format!(
-        "sportsmeet-it-freshgate-{}-{}",
-        std::process::id(),
-        port
-    ));
-    let web_dir = format!("{}/web", env!("CARGO_MANIFEST_DIR"));
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sports-meet"));
-    cmd.args(["--port", &port.to_string()])
-        .args(["--dir", data_dir.to_str().unwrap()])
-        .args(["--web", &web_dir])
-        .args(["--log-level", "error"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().expect("启动被测服务进程失败");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut ready = false;
-    while std::time::Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            // 用自助授权接口探活（业务接口此时被门禁拦，不能用于探活）
-            let (st, _) = send_request(port, "GET", "/api/aim/key/status", &[], b"");
-            if st == 200 {
-                ready = true;
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(ready, "服务在 10 秒内未就绪（授权状态接口不可达）");
-
-    // 1) 自助授权接口可达，且如实报告"未激活"
-    let (st, body) = send_request(port, "GET", "/api/aim/key/status", &[], b"");
-    assert_eq!(st, 200, "授权状态接口必须可达：{}", body);
-    assert!(
-        body.contains("\"key_activated\":false") || body.contains("\"key_activated\": false"),
-        "全新安装应报告未激活：{}",
-        body
-    );
-
-    // 2) 业务接口**直接可用**（免费版契约：无授权物也放行）
-    let (st, body) = send_request(port, "GET", "/api/events", &[], b"");
-    assert_eq!(
-        st, 200,
-        "免费版全新安装的业务接口必须可用（旧契约是 403）：{}",
-        body
-    );
-    // 2b) 授权状态须如实报告放行来源是"免费使用"，而不是伪造一个密钥
-    let (st, body) = send_request(port, "GET", "/api/aim/status", &[], b"");
-    assert_eq!(st, 200, "授权状态接口必须可达：{}", body);
-    assert!(
-        body.contains("无到期限制"),
-        "应如实告知「无到期限制」，而不是假装有密钥：{}",
-        body
-    );
-    assert!(
-        !body.contains("\"granted\":false") && !body.contains("\"granted\": false"),
-        "免费版必须判定为已授权：{}",
-        body
-    );
-
-    // 3) 静态首页可达（门禁刻意放行，否则用户看不到激活界面）
-    let (st, _) = send_request(port, "GET", "/", &[], b"");
-    assert_eq!(st, 200, "静态首页必须可达（激活入口在页面上）");
-
-    // 4) 激活接口可达：乱码密钥应得到明确的失败原因（证明链路接通）
-    let (st, body) = send_request(
-        port,
-        "POST",
-        "/api/aim/key/activate",
-        &[("Content-Type", "application/json")],
-        b"{\"key\":\"not-a-real-key\"}",
-    );
-    assert_eq!(st, 200, "激活接口应返回 200 信封（内含失败原因）：{}", body);
-    assert!(
-        body.contains("\"ok\":false") || body.contains("\"ok\": false"),
-        "假密钥必须激活失败：{}",
-        body
-    );
-    kill_and_reap(&mut child);
-    let _ = std::fs::remove_dir_all(&data_dir);
-
-    // 5) 逃生门：--aim-allow-unlicensed 下业务接口恢复 200
-    let srv = start_server(&["--aim-allow-unlicensed"]);
-    let (st, _) = send_request(srv.port, "GET", "/api/events", &[], b"");
-    assert_eq!(st, 200, "逃生门实例业务接口应放行");
-    let (st, _) = send_request(srv.port, "GET", "/api/aim/key/status", &[], b"");
-    assert_eq!(st, 200, "逃生门实例授权状态接口仍应可达");
-}
