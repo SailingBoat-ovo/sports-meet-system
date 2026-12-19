@@ -1,8 +1,8 @@
-# 校运会积分系统 v2.0（源码）
+# 校运会积分系统 v2.1（源码）
 
 > **改版说明**：本仓库 fork 自 [boy106/sports-meet-system](https://github.com/boy106/sports-meet-system)（同和中学 2026届二班 制作），
-> 在其开源版 v1.9.10 基础上改为通用版 v2.0。原作者署名与 MIT 许可保留不变，改动见 [`更新说明_v2.0.txt`](更新说明_v2.0.txt)。
-> 主要变化：适用任何学校（首次设置学校名与年级）、拖入即导入、秒表记法计时、固定比例实时大屏、English display、移除授权 / 联网 AI / 在线更新代码（完全离线）。
+> 在其开源版 v1.9.10 基础上改为通用版 v2.0 并升级到 **v2.1**。原作者署名与 MIT 许可保留不变，改动见 [`更新说明_v2.0.txt`](更新说明_v2.0.txt) 和 [`更新说明_v2.1.txt`](更新说明_v2.1.txt)。
+> v2.1 新增：**全校长期使用（导入时间自动推算学生毕业届别 / 跨届同名不冲突 / 旧数据补算）** 与 **多存档管理（多学校 / 多校区 / 测试隔离 / 热切换无需重启 / 旧数据无损迁移）**。
 >
 > *A generic, fully offline school sports-meet scoring system (Rust backend + single-page UI). Fork of boy106/sports-meet-system. Click **EN** in the top bar for English.*
 
@@ -26,6 +26,8 @@ Rust 单文件后端 + 内嵌单页前端（`web/index.html` 通过 `include_str
 | 使用教程 | 前端 `#help` 页（F1），含局域网部署、防火墙、Linux、备份、FAQ |
 | 实时大屏 | 固定比例舞台（16:9 / 16:10 / 4:3 / 21:9 / 9:16），离屏测量 → 按栏装箱 → 自动翻页或缩小字号；显示内容可选，设置存浏览器 |
 | 英文显示 | `web/i18n_en.js`（同样内嵌）：顶栏 EN / 中 切换或 `?lang=en`；MutationObserver 翻译屏幕文字与 placeholder/title，词典 + 数据规则（年级、班级、项目名）+ 带 `{s}` 的句式；数据、导出、打印保持中文 |
+| 毕业届别追踪（v2.1） | 导入或添加学生自动记录 `imported_at` 并按学年历推算 `grad_year`（9 月开学、次年 6 月毕业、7 月起算已毕业）；支持按在读/已毕业和届别筛选、跨届同名不冲突、旧数据补算（`POST /api/students/backfill_grad`）与单人修改 |
+| 多存档管理（v2.1） | `data/` 自动整理为 `archives.json` + `logs/` + `audit/` + `archives/<id>/`（含独立 `backups/`）；支持新建空白、复制测试副本、网页热切换无需重启、回收站防误删及 `--archive` 启动参数；旧版 `data/sports_meet.json` 自动无损迁移 |
 
 计分口径（与学校《得分表》一致）：7-5-4-3-2-1；集体项目 ×2；破纪录 +7（显示 `7+7`）；并列同分顺延；按年级、按性别分开排名。
 
