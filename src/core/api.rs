@@ -65,6 +65,12 @@ pub struct Core {
     pub lan: bool,
     /// 实际监听端口（界面展示局域网访问地址用）。
     pub port: u16,
+    /// 根数据目录（存放 archives.json、logs/、audit/、archives/<id>/）。
+    pub root_data_dir: PathBuf,
+    /// 是否启用多存档模式（生产启动 true，单目录测试 false）。
+    pub multi_archive: bool,
+    /// 当前激活的存档 ID（如 "default" / "arc_2"）。
+    pub active_archive: Mutex<String>,
 }
 
 /// 接口运行统计（v1.6.0）。
@@ -172,7 +178,40 @@ impl Core {
             http_stats: Mutex::new(HttpStats::default()),
             lan: false,
             port: 8765,
+            root_data_dir: data_dir.to_path_buf(),
+            multi_archive: false,
+            active_archive: Mutex::new(crate::core::archive::DEFAULT_ID.to_string()),
         }
+    }
+
+    /// 生产启动用：启用多存档目录（`data/archives/<id>/`），并自动迁移旧版根目录数据。
+    pub fn new_with_archives(
+        root_dir: &std::path::Path,
+        web_dir: &std::path::Path,
+        preferred: Option<&str>,
+    ) -> Core {
+        let mut reg = crate::core::archive::bootstrap(root_dir);
+        if let Some(want) = preferred.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Some(found) = reg
+                .archives
+                .iter()
+                .find(|a| a.id == want || a.name == want)
+                .map(|a| a.id.clone())
+            {
+                reg.active = found;
+                let _ = crate::core::archive::save_registry(root_dir, &reg);
+            } else {
+                log_warn!("archive", "未找到指定存档「{}」，继续使用当前存档「{}」", want, reg.active);
+            }
+        }
+        let active_id = reg.active.clone();
+        let active_dir = crate::core::archive::archive_dir(root_dir, &active_id);
+        let _ = std::fs::create_dir_all(&active_dir);
+        let mut c = Core::new(&active_dir, web_dir);
+        c.root_data_dir = root_dir.to_path_buf();
+        c.multi_archive = true;
+        *c.active_archive.lock_recover() = active_id;
+        c
     }
 
     // ------------------------------------------------------------------
@@ -392,13 +431,233 @@ impl Core {
     }
 
     /// 发布事件到全部扩展。
-    /// 数据目录（供扩展存放自己的状态文件）。
+    /// 数据目录（当前激活存档的目录；供备份等模块按存档隔离存放）。
     pub fn data_dir(&self) -> std::path::PathBuf {
         self.store
-            .db_path
+            .current_db_path()
             .parent()
             .unwrap_or(std::path::Path::new("data"))
             .to_path_buf()
+    }
+
+    // ------------------------------------------------------------------
+    // 多存档管理（多学校 / 多校区 / 测试隔离）
+    // ------------------------------------------------------------------
+
+    fn current_archive_meta(&self) -> (String, String) {
+        let id = self.active_archive.lock_recover().clone();
+        if !self.multi_archive {
+            return (id, "默认存档".to_string());
+        }
+        let reg = crate::core::archive::bootstrap(&self.root_data_dir);
+        let name = reg
+            .archives
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| id.clone());
+        (id, name)
+    }
+
+    pub fn list_archives_json(&self) -> Json {
+        let active_id = self.active_archive.lock_recover().clone();
+        let reg = crate::core::archive::bootstrap(&self.root_data_dir);
+        let mut items = Vec::new();
+        for m in &reg.archives {
+            let (school, evs, stus, ress, bytes) =
+                crate::core::archive::peek_archive_summary(&self.root_data_dir, &m.id);
+            let mut o = m.to_json();
+            o.set("active", Json::Bool(m.id == active_id));
+            o.set("school_name", Json::s(school));
+            o.set("events", Json::Int(evs));
+            o.set("students", Json::Int(stus));
+            o.set("results", Json::Int(ress));
+            o.set("size_bytes", Json::Int(bytes as i64));
+            o.set(
+                "rel_path",
+                Json::s(format!("data/archives/{}/", m.id)),
+            );
+            items.push(o);
+        }
+        let mut out = Json::obj();
+        out.set("ok", Json::Bool(true));
+        out.set("multi_archive", Json::Bool(self.multi_archive));
+        out.set("active", Json::s(active_id));
+        out.set("archives", Json::Arr(items));
+        out
+    }
+
+    pub fn create_archive(
+        &self,
+        name: &str,
+        note: &str,
+        clone_from: Option<&str>,
+        switch_now: bool,
+    ) -> Result<Json, ApiErr> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            return Err(ApiErr::new("存档名称需在 1~40 个字之间"));
+        }
+        let mut reg = crate::core::archive::bootstrap(&self.root_data_dir);
+        if reg.archives.iter().any(|a| a.name == name) {
+            return Err(ApiErr::new("已存在同名存档，请换一个名称"));
+        }
+        let id = crate::core::archive::next_archive_id(&reg);
+        let dir = crate::core::archive::archive_dir(&self.root_data_dir, &id);
+        std::fs::create_dir_all(&dir).map_err(|e| ApiErr::new(format!("创建存档目录失败：{}", e)))?;
+
+        if let Some(src_id) = clone_from.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if !crate::core::archive::is_valid_id(src_id)
+                || !reg.archives.iter().any(|a| a.id == src_id)
+            {
+                return Err(ApiErr::new("要复制的源存档不存在"));
+            }
+            // 若复制的是当前激活存档，先落盘确保克隆拿到最新内存数据
+            if src_id == *self.active_archive.lock_recover() {
+                let d = self.store.data.lock_recover().clone();
+                self.store.save(&d).map_err(ApiErr::new)?;
+            }
+            crate::core::archive::clone_archive_db(&self.root_data_dir, src_id, &id)
+                .map_err(ApiErr::new)?;
+        } else {
+            // 新建空白存档：预置常见项目，校名默认为存档名，方便直接开用
+            let mut d = Data::default();
+            store::seed_events(&mut d);
+            d.settings.school_name = name.to_string();
+            d.settings.setup_done = true;
+            let tmp_store = Store::load(&dir);
+            tmp_store.save(&d).map_err(ApiErr::new)?;
+        }
+
+        let now = store::now_string();
+        reg.archives.push(crate::core::archive::ArchiveMeta {
+            id: id.clone(),
+            name: name.to_string(),
+            note: note.trim().to_string(),
+            created_at: now.clone(),
+            last_used_at: now,
+        });
+        crate::core::archive::save_registry(&self.root_data_dir, &reg).map_err(ApiErr::new)?;
+
+        crate::core::audit::record(
+            "admin",
+            "archive.create",
+            &format!(
+                "新建存档：{}（{}）{}",
+                name,
+                id,
+                clone_from
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!("，复制自 {}", s))
+                    .unwrap_or_default()
+            ),
+        );
+
+        if switch_now {
+            self.switch_archive(&id)?;
+        }
+        let mut out = self.list_archives_json();
+        out.set("created_id", Json::s(id));
+        Ok(out)
+    }
+
+    pub fn switch_archive(&self, id: &str) -> Result<Json, ApiErr> {
+        let id = id.trim();
+        if !crate::core::archive::is_valid_id(id) {
+            return Err(ApiErr::new("存档 ID 不合法"));
+        }
+        let mut reg = crate::core::archive::bootstrap(&self.root_data_dir);
+        let Some(pos) = reg.archives.iter().position(|a| a.id == id) else {
+            return Err(ApiErr::with_status("目标存档不存在", 404));
+        };
+
+        // 1) 先把当前内存数据保存回旧存档
+        {
+            let cur = self.store.data.lock_recover().clone();
+            if self.store.current_db_path().parent().is_some() {
+                let _ = self.store.save(&cur);
+            }
+        }
+
+        // 2) 加载目标存档并原子替换内存状态与落盘路径
+        let target_dir = crate::core::archive::archive_dir(&self.root_data_dir, id);
+        let _ = std::fs::create_dir_all(&target_dir);
+        let next_data = Store::read_data_from_dir(&target_dir);
+        {
+            let mut g = self.store.data.lock_recover();
+            *g = next_data;
+            self.store
+                .set_active_db_path(target_dir.join(store::DATA_FILE_NAME));
+        }
+        *self.active_archive.lock_recover() = id.to_string();
+
+        reg.active = id.to_string();
+        reg.archives[pos].last_used_at = store::now_string();
+        let target_name = reg.archives[pos].name.clone();
+        crate::core::archive::save_registry(&self.root_data_dir, &reg).map_err(ApiErr::new)?;
+
+        log_info!("archive", "已切换至存档：{}（{}）", target_name, id);
+        crate::core::audit::record(
+            "admin",
+            "archive.switch",
+            &format!("切换存档：{}（{}）", target_name, id),
+        );
+        self.publish(
+            EventKind::DataImported,
+            Json::obj().set("archive_id", Json::s(id)).clone(),
+        );
+        Ok(self.list_archives_json())
+    }
+
+    pub fn rename_archive(
+        &self,
+        id: &str,
+        name: &str,
+        note: Option<&str>,
+    ) -> Result<Json, ApiErr> {
+        let id = id.trim();
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            return Err(ApiErr::new("存档名称需在 1~40 个字之间"));
+        }
+        let mut reg = crate::core::archive::bootstrap(&self.root_data_dir);
+        if reg.archives.iter().any(|a| a.id != id && a.name == name) {
+            return Err(ApiErr::new("已存在同名存档"));
+        }
+        let Some(m) = reg.archives.iter_mut().find(|a| a.id == id) else {
+            return Err(ApiErr::with_status("存档不存在", 404));
+        };
+        m.name = name.to_string();
+        if let Some(n) = note {
+            m.note = n.trim().to_string();
+        }
+        crate::core::archive::save_registry(&self.root_data_dir, &reg).map_err(ApiErr::new)?;
+        Ok(self.list_archives_json())
+    }
+
+    pub fn delete_archive(&self, id: &str) -> Result<Json, ApiErr> {
+        let id = id.trim();
+        let active_id = self.active_archive.lock_recover().clone();
+        if id == active_id {
+            return Err(ApiErr::new("不能删除当前正在使用的存档，请先切换到其他存档"));
+        }
+        let mut reg = crate::core::archive::bootstrap(&self.root_data_dir);
+        if reg.archives.len() <= 1 {
+            return Err(ApiErr::new("至少需保留一个存档"));
+        }
+        let Some(pos) = reg.archives.iter().position(|a| a.id == id) else {
+            return Err(ApiErr::with_status("存档不存在", 404));
+        };
+        let removed = reg.archives.remove(pos);
+        crate::core::archive::move_archive_to_trash(&self.root_data_dir, id)
+            .map_err(ApiErr::new)?;
+        crate::core::archive::save_registry(&self.root_data_dir, &reg).map_err(ApiErr::new)?;
+        crate::core::audit::record(
+            "admin",
+            "archive.delete",
+            &format!("移除存档到回收站：{}（{}）", removed.name, removed.id),
+        );
+        Ok(self.list_archives_json())
     }
 
     /// 发布一条信息性事件（如核心启动）。
@@ -541,6 +800,10 @@ impl Core {
             o.set("grades", Json::arr(st.grades.iter().map(|g| Json::s(g.clone()))));
             o.set("school_name", Json::s(st.school_name.clone()));
             o.set("setup_done", Json::Bool(st.setup_done));
+            let (arc_id, arc_name) = self.current_archive_meta();
+            o.set("archive_id", Json::s(arc_id));
+            o.set("archive_name", Json::s(arc_name));
+            o.set("multi_archive", Json::Bool(self.multi_archive));
             o.set(
                 "all_grades",
                 Json::arr(crate::core::grade::ALL_GRADES.iter().map(|g| Json::s(*g))),
@@ -1069,10 +1332,36 @@ impl Core {
     // 学生
     // ------------------------------------------------------------------
 
-    pub fn list_students(&self, grade: Option<&str>, class_no: Option<i64>) -> Json {
+    pub fn list_students(
+        &self,
+        grade: Option<&str>,
+        class_no: Option<i64>,
+        grad_status: Option<&str>,
+        grad_year: Option<i64>,
+    ) -> Json {
+        let (now_y, now_m) = crate::core::store::now_year_month();
         self.read(|d| {
             let mut arr = Vec::new();
+            let mut grad_years: Vec<i64> = Vec::new();
+            let mut active_count = 0i64;
+            let mut graduated_count = 0i64;
+            let mut missing_grad_count = 0i64;
+
             for s in &d.students {
+                if let Some(gy) = s.grad_year {
+                    if !grad_years.contains(&gy) {
+                        grad_years.push(gy);
+                    }
+                } else {
+                    missing_grad_count += 1;
+                }
+                let is_grad = s.is_graduated_at(now_y, now_m);
+                if is_grad {
+                    graduated_count += 1;
+                } else {
+                    active_count += 1;
+                }
+
                 if let Some(g) = grade {
                     if s.grade != g {
                         continue;
@@ -1083,8 +1372,22 @@ impl Core {
                         continue;
                     }
                 }
+                if let Some(st) = grad_status {
+                    match st {
+                        "active" if is_grad => continue,
+                        "graduated" if !is_grad => continue,
+                        _ => {}
+                    }
+                }
+                if let Some(gy) = grad_year {
+                    if s.grad_year != Some(gy) {
+                        continue;
+                    }
+                }
                 let mut o = student_to_json(s);
                 o.set("class_name", Json::s(s.class_name()));
+                o.set("grad_label", Json::s(s.grad_label()));
+                o.set("graduated", Json::Bool(is_grad));
                 let regs: Vec<i64> = d
                     .registrations
                     .iter()
@@ -1094,18 +1397,28 @@ impl Core {
                 o.set("events", Json::arr(regs.into_iter().map(Json::Int)));
                 arr.push(o);
             }
+            grad_years.sort_by(|a, b| b.cmp(a));
             let mut o = Json::obj();
             o.set("ok", Json::Bool(true));
             o.set("students", Json::Arr(arr));
+            o.set("grad_years", Json::arr(grad_years.into_iter().map(Json::Int)));
+            o.set("active_count", Json::Int(active_count));
+            o.set("graduated_count", Json::Int(graduated_count));
+            o.set("missing_grad_count", Json::Int(missing_grad_count));
+            o.set("now_year", Json::Int(now_y));
+            o.set("now_month", Json::Int(now_m as i64));
             o
         })
     }
 
-    /// 新增单个或批量学生（去重：同年级同班同名）。
+    /// 新增单个或批量学生（去重：同年级同班同名且未毕业）。
+    /// 未填写导入时间时自动记录当前时间；未填写毕业年份时按导入时间 + 年级自动推算。
     pub fn add_students(&self, students: &[Student]) -> Result<Json, ApiErr> {
         if students.is_empty() {
             return Err(ApiErr::new("没有可添加的学生"));
         }
+        let now_str = crate::core::store::now_string();
+        let (now_y, now_m) = crate::core::store::now_year_month();
         let mut created = Vec::new();
         let mut skipped: Vec<(String, String)> = Vec::new();
         self.write(|d| {
@@ -1129,14 +1442,26 @@ impl Core {
                     skipped.push((s.name.clone(), "性别不合法".into()));
                     continue;
                 }
+                let imported_at = if s.imported_at.trim().is_empty() {
+                    now_str.clone()
+                } else {
+                    s.imported_at.trim().to_string()
+                };
+                let grad_year = s
+                    .grad_year
+                    .or_else(|| crate::core::grade::calc_grad_year_from_datetime(grade, &imported_at));
+                // 长期使用：如果旧库里的同名学生已毕业，允许新一届学生重新录入
                 let dup = d.students.iter().any(|x| {
-                    x.grade == grade && x.class_no == s.class_no && x.name == name
+                    x.grade == grade
+                        && x.class_no == s.class_no
+                        && x.name == name
+                        && !x.is_graduated_at(now_y, now_m)
                 });
                 if dup {
                     // v1.6.0：重名属于**冲突**（数据已存在），不是参数格式错。
                     // 加前缀标记，序列化时映射为 E_CONFLICT，客户端可据此
                     // 区分"改一下再试"与"这人已经录过了，别再试"。
-                    skipped.push((s.name.clone(), "\u{1}该班级已有同名学生".into()));
+                    skipped.push((s.name.clone(), "\u{1}该班级已有同名在读学生".into()));
                     continue;
                 }
                 let stu = Student {
@@ -1145,6 +1470,8 @@ impl Core {
                     class_no: s.class_no,
                     name: name.to_string(),
                     gender: s.gender.clone(),
+                    imported_at,
+                    grad_year,
                 };
                 d.next_student_id += 1;
                 d.students.push(stu.clone());
@@ -1202,15 +1529,37 @@ impl Core {
     /// 任何一条不合格都进 `skipped` 报告，不会半途中断。
     pub fn import_baoming(&self, body: &Json) -> Result<Json, ApiErr> {
         // —— 1) 解析学生与报名条目 ——
+        // 可选：顶层指定整批导入时间（例如补录往年名单时传 "2025-10"）
+        let default_imported_at = body
+            .get_str("imported_at")
+            .or_else(|| body.get_str("import_date"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let mut students: Vec<Student> = Vec::new();
         if let Some(Json::Arr(arr)) = body.get("students") {
             for e in arr {
+                let imp = e.get_string("imported_at");
+                let imported_at = if !imp.trim().is_empty() {
+                    imp.trim().to_string()
+                } else {
+                    default_imported_at.clone()
+                };
+                let grad_year = e
+                    .get("grad_year")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| {
+                        e.get_str("grad_year")
+                            .and_then(crate::core::grade::parse_grad_year)
+                    });
                 students.push(Student {
                     id: 0,
                     grade: e.get_string("grade"),
                     class_no: e.get_i64("class_no").unwrap_or(0),
                     name: e.get_string("name"),
                     gender: e.get_string("gender"),
+                    imported_at,
+                    grad_year,
                 });
             }
         }
@@ -1433,6 +1782,105 @@ impl Core {
         let mut out = self.import_baoming(&payload)?;
         out.set("parse_report", report);
         Ok(out)
+    }
+
+    /// 为旧版未记录导入时间/毕业年份的学生批量补算预计毕业年份。
+    pub fn backfill_student_grad_years(
+        &self,
+        import_date: Option<&str>,
+        overwrite: bool,
+    ) -> Result<Json, ApiErr> {
+        let base_time = match import_date.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(t) => {
+                if crate::core::grade::parse_year_month(t).is_none() {
+                    return Err(ApiErr::new("导入时间格式无法识别，请填写如 2026-10 或 2026-12-19"));
+                }
+                t.to_string()
+            }
+            None => crate::core::store::now_string(),
+        };
+        let (updated, skipped) = self.write(|d| {
+            let mut u = 0i64;
+            let mut s_skip = 0i64;
+            for stu in d.students.iter_mut() {
+                if stu.grad_year.is_some() && !overwrite {
+                    continue;
+                }
+                let imp = if overwrite || stu.imported_at.trim().is_empty() {
+                    base_time.clone()
+                } else {
+                    stu.imported_at.clone()
+                };
+                match crate::core::grade::calc_grad_year_from_datetime(&stu.grade, &imp) {
+                    Some(gy) => {
+                        stu.imported_at = imp;
+                        stu.grad_year = Some(gy);
+                        u += 1;
+                    }
+                    None => {
+                        if stu.imported_at.trim().is_empty() {
+                            stu.imported_at = imp;
+                        }
+                        s_skip += 1;
+                    }
+                }
+            }
+            Ok((u, s_skip))
+        })?;
+        log_info!("api", "补算学生毕业年份：更新 {} 人，无法推算 {} 人", updated, skipped);
+        crate::core::audit::record(
+            "admin",
+            "student.backfill_grad",
+            &format!("补算毕业年份（基准 {}）：更新 {} 人，跳过 {} 人", base_time, updated, skipped),
+        );
+        let mut o = Json::obj();
+        o.set("ok", Json::Bool(true));
+        o.set("updated", Json::Int(updated));
+        o.set("unrecognized", Json::Int(skipped));
+        o.set("base_time", Json::s(base_time));
+        Ok(o)
+    }
+
+    /// 手动更新单个学生的毕业年份或导入时间（用于处理留级/跳级/历史修正）。
+    pub fn update_student_grad(&self, id: i64, body: &Json) -> Result<Json, ApiErr> {
+        let mut updated = self.write(|d| -> Result<Json, ApiErr> {
+            let stu = d
+                .students
+                .iter_mut()
+                .find(|s| s.id == id)
+                .ok_or_else(|| ApiErr::with_status("学生不存在", 404))?;
+            if let Some(imp) = body.get_str("imported_at") {
+                stu.imported_at = imp.trim().to_string();
+            }
+            if body.get("grad_year").is_some() {
+                let v = body.get("grad_year").unwrap();
+                if v.is_null() {
+                    stu.grad_year = None;
+                } else if let Some(n) = v.as_i64() {
+                    if !(1990..=2200).contains(&n) {
+                        return Err(ApiErr::new("毕业年份需在 1990~2200 之间"));
+                    }
+                    stu.grad_year = Some(n);
+                } else if let Some(s) = v.as_str() {
+                    if s.trim().is_empty() {
+                        stu.grad_year = None;
+                    } else {
+                        let parsed = crate::core::grade::parse_grad_year(s)
+                            .ok_or_else(|| ApiErr::new("毕业年份格式无效（如 2029 或 2029届）"))?;
+                        stu.grad_year = Some(parsed);
+                    }
+                }
+            } else if body.get_str("imported_at").is_some() {
+                stu.grad_year = crate::core::grade::calc_grad_year_from_datetime(&stu.grade, &stu.imported_at);
+            }
+            let mut o = student_to_json(stu);
+            let (now_y, now_m) = crate::core::store::now_year_month();
+            o.set("grad_label", Json::s(stu.grad_label()));
+            o.set("graduated", Json::Bool(stu.is_graduated_at(now_y, now_m)));
+            Ok(o)
+        })?;
+        updated.set("ok", Json::Bool(true));
+        Ok(updated)
     }
 
     pub fn delete_preview_student(&self, id: i64) -> Result<Json, ApiErr> {
@@ -3564,6 +4012,32 @@ impl Core {
         };
 
         r("GET", "/api/meta", |c, _| Ok(Response::json(&c.meta_json())));
+        r("GET", "/api/archives", |c, _| Ok(Response::json(&c.list_archives_json())));
+        r("POST", "/api/archives/create", |c, req| {
+            let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
+            let name = body.get_string("name");
+            let note = body.get_string("note");
+            let clone_from = body.get_str("clone_from");
+            let switch_now = body.get("switch").and_then(|v| v.as_bool()).unwrap_or(true);
+            Ok(Response::json(&c.create_archive(&name, &note, clone_from, switch_now)?).with_status(201))
+        });
+        r("POST", "/api/archives/switch", |c, req| {
+            let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
+            let id = body.get_string("id");
+            Ok(Response::json(&c.switch_archive(&id)?))
+        });
+        r("POST", "/api/archives/rename", |c, req| {
+            let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
+            let id = body.get_string("id");
+            let name = body.get_string("name");
+            let note = body.get_str("note");
+            Ok(Response::json(&c.rename_archive(&id, &name, note)?))
+        });
+        r("POST", "/api/archives/delete", |c, req| {
+            let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
+            let id = body.get_string("id");
+            Ok(Response::json(&c.delete_archive(&id)?))
+        });
         // ---- v2.0：拖拽自动导入 / 成绩公布表 / 一键重算 / 诊断 ----
         r("POST", "/api/import/auto", |c, req| {
             let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
@@ -3700,46 +4174,94 @@ impl Core {
                顺带让 `with_code` 有了用武之地（本轮引入的错误码能力）。 */
             let grade = req.query_non_empty("grade");
             let class_no = req.query_pos_int("class_no")?;
-            Ok(Response::json(&c.list_students(grade.as_deref(), class_no)))
+            let grad_status = req.query_non_empty("grad_status");
+            let grad_year = req.query_pos_int("grad_year")?;
+            Ok(Response::json(&c.list_students(
+                grade.as_deref(),
+                class_no,
+                grad_status.as_deref(),
+                grad_year,
+            )))
         });
         r("POST", "/api/students", |c, req| {
             let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
+            let grad_year = body
+                .get("grad_year")
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    body.get_str("grad_year")
+                        .and_then(crate::core::grade::parse_grad_year)
+                });
             let s = Student {
                 id: 0,
                 grade: body.get_string("grade"),
                 class_no: body.get_i64("class_no").unwrap_or(0),
                 name: body.get_string("name"),
                 gender: body.get_string("gender"),
+                imported_at: body.get_string("imported_at"),
+                grad_year,
             };
             Ok(Response::json(&c.add_students(&[s])?).with_status(201))
         });
         r("POST", "/api/students/batch", |c, req| {
             let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
+            let default_imp = body.get_string("imported_at");
             let mut list = Vec::new();
             if let Some(Json::Arr(arr)) = body.get("students") {
                 for e in arr {
+                    let imp = e.get_string("imported_at");
+                    let grad_year = e
+                        .get("grad_year")
+                        .and_then(|v| v.as_i64())
+                        .or_else(|| {
+                            e.get_str("grad_year")
+                                .and_then(crate::core::grade::parse_grad_year)
+                        });
                     list.push(Student {
                         id: 0,
                         grade: e.get_string("grade"),
                         class_no: e.get_i64("class_no").unwrap_or(0),
                         name: e.get_string("name"),
                         gender: e.get_string("gender"),
+                        imported_at: if !imp.is_empty() { imp } else { default_imp.clone() },
+                        grad_year,
                     });
                 }
             }
             // v1.1：支持 text 表格文本导入（带表头任意列序，或固定顺序）
             if let Some(text) = body.get_str("text") {
                 for e in parse_student_import(text)? {
+                    let imp = e.get_string("imported_at");
+                    let grad_year = e
+                        .get("grad_year")
+                        .and_then(|v| v.as_i64())
+                        .or_else(|| {
+                            e.get_str("grad_year")
+                                .and_then(crate::core::grade::parse_grad_year)
+                        });
                     list.push(Student {
                         id: 0,
                         grade: e.get_string("grade"),
                         class_no: e.get_i64("class_no").unwrap_or(0),
                         name: e.get_string("name"),
                         gender: e.get_string("gender"),
+                        imported_at: if !imp.is_empty() { imp } else { default_imp.clone() },
+                        grad_year,
                     });
                 }
             }
             Ok(Response::json(&c.add_students(&list)?).with_status(201))
+        });
+        r("POST", "/api/students/backfill_grad", |c, req| {
+            let body = req.json().unwrap_or_else(|_| Json::obj());
+            let import_date = body.get_str("import_date").or_else(|| body.get_str("imported_at"));
+            let overwrite = body.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(Response::json(&c.backfill_student_grad_years(import_date, overwrite)?))
+        });
+        r("POST", "/api/students/{id}/update", |c, req| {
+            let id = path_i64(req, "id")?;
+            let body = req.json().map_err(|e| ApiErr::new(format!("JSON 解析失败：{}", e)))?;
+            Ok(Response::json(&c.update_student_grad(id, &body)?))
         });
         r("GET", "/api/students/{id}/delete_preview", |c, req| {
             Ok(Response::json(&c.delete_preview_student(path_i64(req, "id")?)?))
@@ -5017,6 +5539,8 @@ pub fn parse_student_import(text: &str) -> Result<Vec<Json>, ApiErr> {
         let grade_col = header_index(&href, &["年级"]);
         let class_col = header_index(&href, &["班级", "班"]);
         let gender_col = header_index(&href, &["性别"]);
+        let grad_col = header_index(&href, &["毕业年份", "毕业时间", "届别", "毕业届别"]);
+        let imp_col = header_index(&href, &["导入时间", "建档时间", "入学时间"]);
         for row in &rows[1..] {
             let cell = |i: Option<usize>| -> String {
                 i.and_then(|i| row.get(i)).cloned().unwrap_or_default()
@@ -5030,6 +5554,17 @@ pub fn parse_student_import(text: &str) -> Result<Vec<Json>, ApiErr> {
                 }
             }
             if let Some(gd) = gender_col { e.set("gender", Json::s(cell(Some(gd)))); }
+            if let Some(gy_col) = grad_col {
+                if let Some(gy) = crate::core::grade::parse_grad_year(&cell(Some(gy_col))) {
+                    e.set("grad_year", Json::Int(gy));
+                }
+            }
+            if let Some(ic) = imp_col {
+                let v = cell(Some(ic));
+                if !v.trim().is_empty() {
+                    e.set("imported_at", Json::s(v));
+                }
+            }
             out.push(e);
         }
     } else {
@@ -5722,9 +6257,9 @@ mod tests {
         let eids = core.read(|d| d.events.iter().take(2).map(|e| e.id).collect::<Vec<_>>());
         core.write(|d| {
             d.students = vec![
-                Student { id: 1, grade: "初一".into(), class_no: 1, name: "甲".into(), gender: "男".into() },
-                Student { id: 2, grade: "初一".into(), class_no: 1, name: "乙".into(), gender: "女".into() },
-                Student { id: 3, grade: "初二".into(), class_no: 2, name: "丙".into(), gender: "男".into() },
+                Student { id: 1, grade: "初一".into(), class_no: 1, name: "甲".into(), gender: "男".into(), imported_at: String::new(), grad_year: None },
+                Student { id: 2, grade: "初一".into(), class_no: 1, name: "乙".into(), gender: "女".into(), imported_at: String::new(), grad_year: None },
+                Student { id: 3, grade: "初二".into(), class_no: 2, name: "丙".into(), gender: "男".into(), imported_at: String::new(), grad_year: None },
             ];
             d.next_student_id = 4;
             d.registrations = vec![
@@ -5928,5 +6463,134 @@ mod tests {
         let again = core.import_baoming_file(&body).unwrap();
         assert_eq!(again.get_i64("added"), Some(0), "重复导入不得翻倍");
         assert_eq!(again.get_i64("registrations_added"), Some(0));
+    }
+
+    #[test]
+    fn student_graduation_year_auto_calc_filter_and_backfill() {
+        let (core, _, _) = baoming_core("grad_year");
+
+        // 1) 导入带「导入时间」和未填「毕业年份」的名单 → 自动推算届别
+        let csv = "姓名,年级,班级,性别,导入时间,毕业年份\n\
+                   小明,初一,1,男,2026-10-15,\n\
+                   小红,初二,1,女,2026-10-15,\n\
+                   老学长,初三,1,男,2020-10-15,\n";
+        let mut body = Json::obj();
+        body.set("filename", Json::s("名单.csv"));
+        body.set("text", Json::s(csv));
+        let out = core.import_roster_file(&body).unwrap();
+        assert_eq!(out.get_i64("added"), Some(3));
+
+        let all = core.list_students(None, None, None, None);
+        let arr = all.get("students").unwrap().as_arr().unwrap();
+        let find_gy = |name: &str| {
+            arr.iter()
+                .find(|s| s.get_string("name") == name)
+                .and_then(|s| s.get_i64("grad_year"))
+        };
+        assert_eq!(find_gy("小明"), Some(2029));
+        assert_eq!(find_gy("小红"), Some(2028));
+        assert_eq!(find_gy("老学长"), Some(2021));
+
+        // 2) 按毕业状态筛选
+        let grads = core.list_students(None, None, Some("graduated"), None);
+        assert_eq!(grads.get("students").unwrap().as_arr().unwrap().len(), 1);
+        let actives = core.list_students(None, None, Some("active"), None);
+        assert_eq!(actives.get("students").unwrap().as_arr().unwrap().len(), 2);
+
+        // 3) 同一班同名但旧生已毕业 → 允许新一届学生录入
+        let dup_ok = core.add_students(&[Student {
+            id: 0,
+            grade: "初三".into(),
+            class_no: 1,
+            name: "老学长".into(),
+            gender: "男".into(),
+            imported_at: "2026-10-15".into(),
+            grad_year: None,
+        }]).unwrap();
+        assert_eq!(dup_ok.get_i64("added"), Some(1));
+
+        // 4) 补算旧数据（无 grad_year）
+        core.write(|d| {
+            d.students.push(Student {
+                id: d.next_student_id,
+                grade: "初一".into(),
+                class_no: 2,
+                name: "旧数据生".into(),
+                gender: "男".into(),
+                imported_at: String::new(),
+                grad_year: None,
+            });
+            d.next_student_id += 1;
+            Ok(())
+        }).unwrap();
+        let bf = core.backfill_student_grad_years(Some("2025-10"), false).unwrap();
+        assert_eq!(bf.get_i64("updated"), Some(1));
+        let by_year = core.list_students(None, None, None, Some(2028));
+        let names_2028: Vec<String> = by_year
+            .get("students")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|s| s.get_string("name"))
+            .collect();
+        assert!(names_2028.contains(&"旧数据生".to_string()));
+        assert!(names_2028.contains(&"小红".to_string()));
+    }
+
+    #[test]
+    fn multi_archive_create_clone_switch_and_isolate() {
+        let root = std::env::temp_dir().join(format!(
+            "sports_meet_multi_arc_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let core = Arc::new(Core::new_with_archives(&root, std::path::Path::new("web"), None));
+
+        // 1) 默认存档加一名学生
+        core.add_students(&[Student {
+            id: 0,
+            grade: "初一".into(),
+            class_no: 1,
+            name: "甲生".into(),
+            gender: "男".into(),
+            imported_at: "2026-10-01".into(),
+            grad_year: None,
+        }]).unwrap();
+        assert_eq!(core.list_students(None, None, None, None).get("students").unwrap().as_arr().unwrap().len(), 1);
+
+        // 2) 新建空白存档并自动切换 → 应为空名单
+        let c1 = core.create_archive("南校区", "新校区", None, true).unwrap();
+        let arc_south = c1.get_string("created_id");
+        assert_eq!(core.list_students(None, None, None, None).get("students").unwrap().as_arr().unwrap().len(), 0);
+        assert_eq!(core.meta_json().get_string("archive_name"), "南校区");
+
+        // 3) 复制 default 存档到测试存档并切换 → 应带出甲生，且修改不影响 default
+        let c2 = core.create_archive("测试副本", "", Some("default"), true).unwrap();
+        let arc_test = c2.get_string("created_id");
+        assert_eq!(core.list_students(None, None, None, None).get("students").unwrap().as_arr().unwrap().len(), 1);
+        core.add_students(&[Student {
+            id: 0,
+            grade: "初二".into(),
+            class_no: 2,
+            name: "乙生".into(),
+            gender: "女".into(),
+            imported_at: "2026-10-01".into(),
+            grad_year: None,
+        }]).unwrap();
+
+        // 4) 切回 default，确认仍只有甲生
+        core.switch_archive("default").unwrap();
+        assert_eq!(core.list_students(None, None, None, None).get("students").unwrap().as_arr().unwrap().len(), 1);
+
+        // 5) 删除非当前存档
+        core.rename_archive(&arc_south, "东校区", Some("改名")).unwrap();
+        core.delete_archive(&arc_test).unwrap();
+        assert!(core.delete_archive("default").is_err(), "不能删除当前激活存档");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

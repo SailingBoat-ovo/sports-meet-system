@@ -67,7 +67,7 @@ fn first_run_setup_and_grade_normalization() {
         "名单.csv",
         "姓名,班别,性别\n甲,高一(1)班,男\n乙,高中一年级2班,男\n丙,八年级3班,女\n丁,小学三年级（1）班,女\n",
     );
-    let st = core.list_students(None, None);
+    let st = core.list_students(None, None, None, None);
     let got: Vec<(String, String)> = st
         .get("students")
         .and_then(|v| v.as_arr())

@@ -348,7 +348,7 @@ pub fn baoming_template_csv(events: &[Event]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 pub fn roster_template_rows() -> Vec<Vec<String>> {
-    let width = 5;
+    let width = 6;
     let mut rows: Vec<Vec<String>> = Vec::new();
     rows.push(vec![
         "校运会 · 参赛名单（只导人选；项目请在系统「报名」页选）".into(),
@@ -359,6 +359,7 @@ pub fn roster_template_rows() -> Vec<Vec<String>> {
         "班级".into(),
         "性别".into(),
         "学号".into(),
+        "毕业年份".into(),
     ]);
     // 示例行：姓名含「示例」，导入时自动跳过。
     rows.push(vec![
@@ -367,6 +368,7 @@ pub fn roster_template_rows() -> Vec<Vec<String>> {
         "1".into(),
         "男".into(),
         "2601".into(),
+        String::new(),
     ]);
     for _ in 0..15 {
         rows.push(vec![String::new(); width]);
@@ -376,8 +378,10 @@ pub fn roster_template_rows() -> Vec<Vec<String>> {
     rows.push(vec![
         String::new(),
         "填写说明：姓名必填；年级写「初一」、班级写「1」（或班级直接写「初一1」也可）；\
-         性别不填时报名阶段需人工确认；示例行导入时自动跳过；已存在的学生会自动跳过，不会覆盖。"
+         毕业年份可留空（系统将按导入时间和年级自动推算预计毕业届别，支持全校长期使用）；\
+         性别不填时报名阶段需人工确认；示例行导入时自动跳过；已存在的在读学生会自动跳过，不会覆盖。"
             .into(),
+        String::new(),
         String::new(),
         String::new(),
         String::new(),

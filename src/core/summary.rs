@@ -390,6 +390,8 @@ mod tests {
                 class_no: if i <= 2 { 1 } else { 2 },
                 name: format!("学生{}", i),
                 gender: "男".into(),
+                imported_at: String::new(),
+                grad_year: None,
             })
             .collect();
         d

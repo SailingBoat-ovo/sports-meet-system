@@ -495,6 +495,10 @@ struct Columns {
     grade: Option<usize>,
     gender: Option<usize>,
     note: Option<usize>,
+    /// 可选：显式「毕业年份 / 毕业时间 / 届别」列；留空时按导入时间自动推算
+    grad_year: Option<usize>,
+    /// 可选：显式「导入时间 / 建档时间 / 入学时间」列；留空时取当前时间
+    imported_at: Option<usize>,
     events: Vec<(usize, String)>,
 }
 
@@ -505,6 +509,8 @@ fn classify_columns(header: &[String]) -> Result<Columns, ApiErr> {
         grade: None,
         gender: None,
         note: None,
+        grad_year: None,
+        imported_at: None,
         events: Vec::new(),
     };
     for (i, h) in header.iter().enumerate() {
@@ -522,6 +528,10 @@ fn classify_columns(header: &[String]) -> Result<Columns, ApiErr> {
             c.gender = Some(i);
         } else if matches!(t, "备注" | "说明") {
             c.note = Some(i);
+        } else if matches!(t, "毕业年份" | "毕业时间" | "届别" | "毕业届别" | "毕业") {
+            c.grad_year = Some(i);
+        } else if matches!(t, "导入时间" | "建档时间" | "入学时间" | "记录时间") {
+            c.imported_at = Some(i);
         } else if matches!(
             t.to_ascii_lowercase().as_str(),
             "序号" | "no" | "no." | "编号" | "学号" | "考号" | "考籍号"
@@ -634,6 +644,9 @@ fn parse_rows(rows: &[Vec<String>], events: Option<&[Event]>) -> Result<(Json, J
                 continue;
             };
             let note = cols.note.map(get).unwrap_or("").to_string();
+            let raw_grad = cols.grad_year.map(get).unwrap_or("");
+            let parsed_grad = crate::core::grade::parse_grad_year(raw_grad);
+            let raw_imported_at = cols.imported_at.map(get).unwrap_or("").to_string();
             let key = (grade.clone(), class_no, name.clone());
             if !seen_students.contains(&key) {
                 seen_students.push(key.clone());
@@ -642,6 +655,12 @@ fn parse_rows(rows: &[Vec<String>], events: Option<&[Event]>) -> Result<(Json, J
                 s.set("grade", Json::s(grade.clone()));
                 s.set("class_no", Json::Int(class_no));
                 s.set("gender", Json::s(gender.clone()));
+                if !raw_imported_at.is_empty() {
+                    s.set("imported_at", Json::s(raw_imported_at));
+                }
+                if let Some(gy) = parsed_grad {
+                    s.set("grad_year", Json::Int(gy));
+                }
                 students.push(s);
                 if !grades.contains(&grade) {
                     grades.push(grade.clone());

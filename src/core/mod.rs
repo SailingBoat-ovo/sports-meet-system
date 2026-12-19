@@ -25,6 +25,7 @@
 //! （宏）是**运行时**展开，不产生类型级依赖。`audit` 同理。
 
 pub mod api;
+pub mod archive;
 pub mod audit;
 // v1.9.3 报名表文件解析（xlsx/csv → 导入 payload），只依赖 json/model/api。
 pub mod baoming;

@@ -301,8 +301,8 @@ mod tests {
     fn data() -> Data {
         let mut d = Data::default();
         crate::core::store::seed_events(&mut d);
-        d.students.push(Student { id: 1, grade: "初二".into(), class_no: 7, name: "张三".into(), gender: "男".into() });
-        d.students.push(Student { id: 2, grade: "初二".into(), class_no: 4, name: "李四".into(), gender: "男".into() });
+        d.students.push(Student { id: 1, grade: "初二".into(), class_no: 7, name: "张三".into(), gender: "男".into(), imported_at: String::new(), grad_year: None });
+        d.students.push(Student { id: 2, grade: "初二".into(), class_no: 4, name: "李四".into(), gender: "男".into(), imported_at: String::new(), grad_year: None });
         let eid = d.events[0].id;
         for (i, (sid, txt, val, rank, pts, rec)) in [
             (1, "13\"02", 13.02, 1, 14.0, true),

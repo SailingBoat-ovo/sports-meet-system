@@ -654,6 +654,8 @@ mod tests {
             class_no: 1,
             name: name.into(),
             gender: gender.into(),
+            imported_at: String::new(),
+            grad_year: None,
         }
     }
 

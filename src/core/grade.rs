@@ -126,6 +126,115 @@ pub fn group_label(grade: &str) -> String {
     }
 }
 
+/// 当前年级距离本学段毕业还有多少年（小学 6 年、初中 3 年、高中 3 年）。
+/// 自定义年级无法推断，返回 None。
+pub fn years_until_graduation(grade: &str) -> Option<i64> {
+    match normalize(grade)? {
+        "一年级" => Some(5),
+        "二年级" => Some(4),
+        "三年级" => Some(3),
+        "四年级" => Some(2),
+        "五年级" => Some(1),
+        "六年级" => Some(0),
+        "初一" => Some(2),
+        "初二" => Some(1),
+        "初三" => Some(0),
+        "高一" => Some(2),
+        "高二" => Some(1),
+        "高三" => Some(0),
+        _ => None,
+    }
+}
+
+/// 按学年历（9 月开学，次年 6 月毕业）推算预计毕业年份。
+/// 例如：2026 年 11 月导入「初一」→ 当前学年 2027 年 6 月结束，再过 2 年 → 2029 届。
+/// 例如：2027 年 3 月导入「初三」→ 当前学年 2027 年 6 月结束，再过 0 年 → 2027 届。
+pub fn calc_grad_year(grade: &str, year: i64, month: u32) -> Option<i64> {
+    if !(1900..=2200).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let left = years_until_graduation(grade)?;
+    let school_end_year = if month >= 9 { year + 1 } else { year };
+    Some(school_end_year + left)
+}
+
+/// 从导入时间文本中提取 (年份, 月份)。
+/// 支持 "2026-12-19 21:00:00"、"2026-12"、"2026/10/01"、"2026年10月" 等；只写年份按 9 月开学算。
+pub fn parse_year_month(raw: &str) -> Option<(i64, u32)> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut nums: Vec<i64> = Vec::new();
+    let mut cur = String::new();
+    for ch in t.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            if let Ok(v) = cur.parse::<i64>() {
+                nums.push(v);
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        if let Ok(v) = cur.parse::<i64>() {
+            nums.push(v);
+        }
+    }
+    let year = *nums.first()?;
+    if !(1900..=2200).contains(&year) {
+        return None;
+    }
+    let month = match nums.get(1).copied() {
+        Some(m) if (1..=12).contains(&m) => m as u32,
+        _ => 9, // 只写了年份时按秋季开学（9月）口径计算
+    };
+    Some((year, month))
+}
+
+/// 根据年级和导入时间文本推算毕业年份。
+pub fn calc_grad_year_from_datetime(grade: &str, imported_at: &str) -> Option<i64> {
+    let (y, m) = parse_year_month(imported_at)?;
+    calc_grad_year(grade, y, m)
+}
+
+/// 解析表格里显式填写的毕业年份/届别（如 "2029"、"2029届"、"2029-06"、"2029年6月"、"29届"）。
+pub fn parse_grad_year(raw: &str) -> Option<i64> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut cur = String::new();
+    for ch in t.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            break;
+        }
+    }
+    let v = cur.parse::<i64>().ok()?;
+    let y = if (0..=99).contains(&v) { 2000 + v } else { v };
+    if (1990..=2200).contains(&y) {
+        Some(y)
+    } else {
+        None
+    }
+}
+
+/// 截至 (year, month) 时该届学生是否已毕业（按 6 月毕业、7 月起算已毕业）。
+pub fn is_graduated(grad_year: i64, year: i64, month: u32) -> bool {
+    year > grad_year || (year == grad_year && month >= 7)
+}
+
+/// 毕业年份展示标签：2029 → "2029届"。
+pub fn grad_label(grad_year: Option<i64>) -> String {
+    match grad_year {
+        Some(y) => format!("{}届", y),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +278,31 @@ mod tests {
         assert_eq!(group_label("初二"), "八年级组");
         assert_eq!(group_label("高一"), "高一组");
         assert_eq!(group_label("三年级"), "三年级组");
+    }
+
+    #[test]
+    fn graduation_year_calculation() {
+        // 秋季学期（9~12月）导入：当前学年次年毕业
+        assert_eq!(calc_grad_year("初一", 2026, 11), Some(2029));
+        assert_eq!(calc_grad_year("初二", 2026, 11), Some(2028));
+        assert_eq!(calc_grad_year("初三", 2026, 11), Some(2027));
+        assert_eq!(calc_grad_year("一年级", 2026, 9), Some(2032));
+        assert_eq!(calc_grad_year("高一", 2026, 10), Some(2029));
+        // 春季学期（1~8月）导入：当前学年当年毕业
+        assert_eq!(calc_grad_year("初三", 2027, 3), Some(2027));
+        assert_eq!(calc_grad_year("八年级", 2027, 3), Some(2028));
+        // 未知年级无法推算
+        assert_eq!(calc_grad_year("奥创七", 2026, 11), None);
+        // 字符串解析
+        assert_eq!(calc_grad_year_from_datetime("初一", "2026-12-19 21:00:00"), Some(2029));
+        assert_eq!(calc_grad_year_from_datetime("初二", "2026年10月"), Some(2028));
+        assert_eq!(parse_grad_year("2029届"), Some(2029));
+        assert_eq!(parse_grad_year("2029-06"), Some(2029));
+        assert_eq!(parse_grad_year("28届"), Some(2028));
+        assert_eq!(grad_label(Some(2029)), "2029届");
+        // 毕业状态判定（7月起算已毕业）
+        assert!(!is_graduated(2027, 2027, 6));
+        assert!(is_graduated(2027, 2027, 7));
+        assert!(is_graduated(2027, 2028, 1));
     }
 }

@@ -1418,6 +1418,8 @@ mod tests {
             class_no: 1,
             name: name.into(),
             gender: "男".into(),
+            imported_at: String::new(),
+            grad_year: None,
         }
     }
 

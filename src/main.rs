@@ -68,6 +68,7 @@ const USAGE: &str = "用法：sports-meet [选项]
   --lan                对局域网开放（其他电脑用 http://本机IP:端口 访问）
   --password 口令      设置管理口令（局域网模式强烈建议设置）
   --dir data           数据目录
+  --archive 名称或ID   启动时打开指定学校存档（默认上次使用的存档）
   --no-browser         启动后不自动打开浏览器
   --config 文件        读取配置文件（默认读取程序旁的 config.json）
   --log-level INFO     日志级别 DEBUG/INFO/WARN/ERROR
@@ -134,6 +135,7 @@ fn main() {
 
     let mut port: u16 = cfg.port.unwrap_or(8765);
     let mut dir = cfg.dir.clone().unwrap_or_else(|| PathBuf::from("data"));
+    let mut archive_arg: Option<String> = None;
     let mut web_dir = cfg.web.clone().unwrap_or_else(|| PathBuf::from("web"));
     let mut log_level_str = cfg.log_level.clone().unwrap_or_else(|| "INFO".into());
     let mut undo_keep = cfg.undo_keep.unwrap_or(10);
@@ -157,6 +159,10 @@ fn main() {
             }
             "--dir" if i + 1 < args.len() => {
                 dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--archive" if i + 1 < args.len() => {
+                archive_arg = Some(args[i + 1].clone());
                 i += 1;
             }
             "--web" if i + 1 < args.len() => {
@@ -223,14 +229,14 @@ fn main() {
         if password.is_empty() { "未启用" } else { "已启用" }
     );
 
-    let mut core = Core::new(&dir, &web_dir);
+    let mut core = Core::new_with_archives(&dir, &web_dir, archive_arg.as_deref());
     core.undo_keep = undo_keep;
     core.password = if password.is_empty() { None } else { Some(password) };
     core.lan = lan;
     core.port = port;
     let core = Arc::new(core);
 
-    let exts = extensions::load_extensions(core.data_dir());
+    let exts = extensions::load_extensions(core.root_data_dir.clone());
     for e in &exts {
         core.register_extension(Arc::clone(e));
     }
@@ -263,6 +269,8 @@ fn main() {
     } else {
         println!("  当前仅本机可访问。需要别的电脑访问，请用「局域网共享启动」或加 --lan");
     }
+    let cur_meta = core.meta_json();
+    println!("  当前存档：  {}（{}）", cur_meta.get_string("archive_name"), cur_meta.get_string("archive_id"));
     println!("  数据目录：  {}", dir.display());
     println!("  使用教程：  http://127.0.0.1:{}/#help", port);
     println!();

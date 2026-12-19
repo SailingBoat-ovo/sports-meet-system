@@ -1394,6 +1394,7 @@ table.tbl { width: 100%; border: 1px solid var(--line); border-radius: var(--r-m
       <div class="tb-title" id="tb-title"><span class="crumb" id="tb-crumb">赛前准备</span><b id="tb-page">项目管理</b></div>
       <span class="hint" id="undo-hint" style="margin:0;"></span>
       <span class="top-spacer"></span>
+      <button class="btn small" id="tb-arc-btn" title="切换或管理学校存档（多校区 / 测试隔离）" style="display:inline-flex;align-items:center;gap:5px;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📁 <span id="tb-arc-name">默认存档</span> ▾</button>
       <button class="tb-search" id="cmdk-open-top" title="搜索页面、功能与学生（Ctrl+K）" aria-label="搜索">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
         <span class="tb-search-text">搜索页面、功能、学生…</span><kbd>Ctrl K</kbd>
@@ -1463,6 +1464,7 @@ table.tbl { width: 100%; border: 1px solid var(--line); border-radius: var(--r-m
             <div class="fld"><label>班级</label><input id="st-class" type="number" min="1" placeholder="1"></div>
             <div class="fld"><label>姓名</label><input id="st-name" placeholder="张三"></div>
             <div class="fld"><label>性别</label><select id="st-gender"><option>男</option><option>女</option><option value="">未知</option></select></div>
+            <div class="fld"><label>毕业年份（可选）</label><input id="st-grad-year" type="number" min="1990" max="2200" placeholder="留空按导入时间自动算"></div>
           </div>
           <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn primary" id="st-add">添加</button>
@@ -1477,8 +1479,9 @@ table.tbl { width: 100%; border: 1px solid var(--line); border-radius: var(--r-m
           <div id="st-roster-box" style="display:none;margin-top:12px;">
             <p class="hint" style="margin:0 0 8px;">
               <b>① 先导名单</b>：上传 Excel / CSV，表头只要有 <b>姓名</b> 与 <b>班别</b>
-              （或 <b>年级</b> + <b>班级</b> 两列）即可，<b>性别</b>可选，<b>不需要项目列</b>。
-              导入<strong>只加人不建报名</strong>，已存在的学生自动跳过，<b>不覆盖</b>现有名单与报名。
+              （或 <b>年级</b> + <b>班级</b> 两列）即可，<b>性别</b>与<b>毕业年份</b>可选，<b>不需要项目列</b>。
+              未填毕业年份时，系统自动根据<b>导入时间与年级</b>记录预计毕业届别（如初一秋季导入→3年后毕业），支持学校长期使用。
+              导入<strong>只加人不建报名</strong>，已存在的<b>在读</b>学生自动跳过，<b>不覆盖</b>现有名单与报名。
               导完点「下一步：去报名」，在报名页勾选学生 → 选项目。
             </p>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
@@ -1525,16 +1528,23 @@ table.tbl { width: 100%; border: 1px solid var(--line); border-radius: var(--r-m
         <div class="card">
           <h2>学生名单 <span class="tag" id="st-count"></span>
             <span style="flex:1;"></span>
+            <select id="st-filter-grad-status" style="width:auto;" title="按学籍状态筛选">
+              <option value="">全部学籍</option><option value="active">在读</option><option value="graduated">已毕业</option>
+            </select>
+            <select id="st-filter-grad-year" style="width:auto;" title="按毕业届别筛选">
+              <option value="">全部届别</option>
+            </select>
             <select id="st-filter-grade" style="width:auto;"></select>
             <select id="st-filter-class" style="width:auto;"><option value="">全部班级</option></select>
             <select id="st-filter-reg" style="width:auto;" title="按报名情况筛选">
               <option value="">全部学生</option><option value="yes">已报名</option><option value="no">未报名</option>
             </select>
+            <button class="btn small" id="st-backfill-grad" title="为未记录毕业年份的旧学生批量补算毕业届别">补算毕业年份</button>
             <button class="btn small" id="st-export-list" title="把当前筛选出来的学生导出成 CSV（Excel 可直接打开）">导出当前列表</button>
           </h2>
           <div class="reg-sum" id="st-reg-sum"></div>
           <div class="tbl-wrap">
-            <table style="min-width:640px;"><thead><tr><th>#</th><th>姓名</th><th>性别</th><th>年级</th><th>班级</th><th>报名项目</th><th></th></tr></thead>
+            <table style="min-width:780px;"><thead><tr><th>#</th><th>姓名</th><th>性别</th><th>年级</th><th>班级</th><th>毕业届别</th><th>导入时间</th><th>报名项目</th><th></th></tr></thead>
             <tbody id="st-tbody"></tbody></table>
           </div>
         </div>
@@ -1767,6 +1777,18 @@ table.tbl { width: 100%; border: 1px solid var(--line); border-radius: var(--r-m
       <!-- ============ 系统设置 ============ -->
       <section class="page" id="page-settings">
         <div class="card">
+          <h2>学校存档管理 <span class="tag">多学校 / 多校区 / 测试隔离</span>
+            <span style="flex:1;"></span>
+            <button class="btn small" id="se-arc-clone">复制当前存档（测试用）</button>
+            <button class="btn primary small" id="se-arc-new">+ 新建空白存档</button>
+          </h2>
+          <div class="hint" style="margin-bottom:10px;">
+            每个存档独立保存在 <code>data/archives/&lt;id&gt;/</code>（含独立数据与备份），切换即时生效无需重启；
+            日志与审计链统一存放在 <code>data/logs/</code> 与 <code>data/audit/</code>。
+          </div>
+          <div id="se-arc-list"></div>
+        </div>
+        <div class="card">
           <h2>计分与报名参数 <span class="tag">调整后立即生效，只影响之后的计算</span></h2>
           <div class="set-grid">
             <div class="fld span-2"><label>学校名称（显示在公布表标题、大屏上）</label><input id="se-school" maxlength="40"></div>
@@ -1845,7 +1867,7 @@ table.tbl { width: 100%; border: 1px solid var(--line); border-radius: var(--r-m
           <div class="toolbar" style="margin-bottom:0;">
             <button class="btn danger" id="se-undo-page">撤销最近一次删除/清空</button>
           </div>
-          <div class="hint" style="margin-top:8px;">备份文件保存在 data/backups/；日志保存在 data/logs/。</div>
+          <div class="hint" id="se-path-hint" style="margin-top:8px;">当前存档备份保存在 data/archives/default/backups/；全局日志保存在 data/logs/。</div>
         </div>
       </section>
 
@@ -3260,13 +3282,27 @@ function fillClassFilter(sel, grades, count) {
 }
 let ST_LIST = [];
 let ST_EV_NAMES = new Map();
+function fillGradYearFilter(sel, years) {
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">全部届别</option>` +
+    (years || []).map(y => `<option value="${y}">${y}届</option>`).join("");
+  sel.value = cur;
+}
 async function refreshStudentsPage() {
   fillClassFilter($("st-filter-class"), META.grades, META.class_count);
   const g = $("st-filter-grade").value, c = $("st-filter-class").value, reg = $("st-filter-reg").value;
+  const gs = $("st-filter-grad-status").value, gy = $("st-filter-grad-year").value;
+  const qs = `grade=${encodeURIComponent(g)}&class_no=${encodeURIComponent(c)}&grad_status=${encodeURIComponent(gs)}&grad_year=${encodeURIComponent(gy)}`;
   const [d, evs] = await Promise.all([
-    api(`/api/students?grade=${encodeURIComponent(g)}&class_no=${encodeURIComponent(c)}`),
+    api(`/api/students?${qs}`),
     api("/api/events").catch(() => ({events: []})),
   ]);
+  fillGradYearFilter($("st-filter-grad-year"), d.grad_years || []);
+  const bfBtn = $("st-backfill-grad");
+  if (bfBtn) {
+    const miss = d.missing_grad_count || 0;
+    bfBtn.textContent = miss > 0 ? `补算毕业年份（${miss}）` : "补算毕业年份";
+  }
   ST_EV_NAMES = new Map((evs.events || []).map(e => [e.id, e.name]));
   const all = d.students || [];
   const isReg = s => (s.events || []).length > 0;
@@ -3274,29 +3310,35 @@ async function refreshStudentsPage() {
   const list = reg === "yes" ? all.filter(isReg) : reg === "no" ? all.filter(s => !isReg(s)) : all;
   ST_LIST = list;
   $("st-count").textContent = reg ? `${list.length} / ${all.length} 人` : `共 ${all.length} 人`;
-  $("st-reg-sum").innerHTML = all.length ? `
+  $("st-reg-sum").innerHTML = (all.length || (d.active_count || 0) || (d.graduated_count || 0)) ? `
+    <span>全校在读 <b>${d.active_count || 0}</b> · 已毕业 <b>${d.graduated_count || 0}</b></span>
     <span>当前范围 <b>${all.length}</b> 人</span>
     <span class="ok">已报名 <b>${nReg}</b></span>
     <span class="no">未报名 <b>${all.length - nReg}</b></span>
-    <span class="bar"><i style="width:${(nReg * 100 / all.length).toFixed(1)}%"></i></span>
+    <span class="bar"><i style="width:${all.length ? (nReg * 100 / all.length).toFixed(1) : 0}%"></i></span>
     ${reg !== "no" && all.length - nReg ? `<button class="btn small" id="st-show-unreg">只看未报名</button>` : ""}` : "";
   const sb = $("st-show-unreg");
   if (sb) sb.onclick = () => { $("st-filter-reg").value = "no"; refreshStudentsPage(); };
   const evText = s => (s.events || []).map(id => ST_EV_NAMES.get(id) || `#${id}`).join("、");
+  const gradCell = s => {
+    const lbl = s.grad_label || (s.grad_year ? `${s.grad_year}届` : "未设置");
+    const cls = s.graduated ? "unreg-pill" : (s.grad_year ? "ev-chips" : "hint");
+    const state = s.grad_year ? (s.graduated ? "（已毕业）" : "（在读）") : "";
+    return `<button class="btn small st-edit-grad ${cls}" data-id="${s.id}" data-year="${s.grad_year || ""}" data-name="${esc(s.name)}" title="点击修改预计毕业年份" style="border:none;padding:2px 6px;">${esc(lbl + state)}</button>`;
+  };
   $("st-tbody").innerHTML = list.map((s, i) => `
     <tr><td>${i + 1}</td><td><b>${esc(s.name)}</b></td><td>${esc(s.gender || "-")}</td>
     <td>${esc(s.grade)}</td><td>${esc(s.class_name)}</td>
+    <td>${gradCell(s)}</td>
+    <td class="hint" style="white-space:nowrap;">${esc((s.imported_at || "").slice(0, 10) || "-")}</td>
     <td>${isReg(s) ? `<span class="ev-chips">${esc(evText(s))}</span>` : `<span class="unreg-pill">未报名</span>`}</td>
     <td><button class="del-x" title="删除" data-id="${s.id}">✕</button></td></tr>`).join("")
-    || `<tr><td colspan="7" class="empty"><span class="big">🧑‍🎓</span>${all.length ? "这个筛选条件下没有学生" : "暂无学生，把名单拖进窗口即可导入"}</td></tr>`;
+    || `<tr><td colspan="9" class="empty"><span class="big">🧑‍🎓</span>${all.length ? "这个筛选条件下没有学生" : "暂无学生，把名单拖进窗口即可导入"}</td></tr>`;
   $$("#st-tbody .del-x").forEach(b => b.onclick = () => delStudent(+b.dataset.id));
+  $$("#st-tbody .st-edit-grad").forEach(b => b.onclick = () => editStudentGrad(+b.dataset.id, b.dataset.name, b.dataset.year));
 }
 async function delStudent(id) {
   const pv = await api(`/api/students/${id}/delete_preview`);
-  /* 契约：GET /api/students/{id}/delete_preview 同样返回**扁平**对象
-     {ok, name, class_name, registrations, results}。
-     v1.4 及更早版本误写成 `pv.preview` → TypeError，删除学生功能实际不可用。
-     v1.5 修复（与 delEvent 同源问题，见 05_踩坑记录 #30）。 */
   const p = pv.preview || pv;
   const ok = await modalConfirm({
     title: `删除学生「${p.name}」`,
@@ -3310,18 +3352,39 @@ async function delStudent(id) {
   toast("学生已删除，可撤销", "ok");
   refreshStudentsPage();
 }
+async function editStudentGrad(id, name, curYear) {
+  const input = prompt(`修改「${name}」的预计毕业年份（如 2029；留空则清除）：`, curYear || "");
+  if (input === null) return;
+  const trimmed = input.trim();
+  const payload = trimmed ? { grad_year: trimmed } : { grad_year: null };
+  await api(`/api/students/${id}/update`, { method: "POST", body: payload });
+  toast("毕业年份已更新", "ok");
+  refreshStudentsPage();
+}
+async function backfillStudentGrad() {
+  const def = new Date().toISOString().slice(0, 7);
+  const input = prompt("请输入旧学生的导入年月（如 2025-10，用于按年级推算毕业年份；留空按当前时间补算未设置毕业年份的学生）：", def);
+  if (input === null) return;
+  const d = await api("/api/students/backfill_grad", { method: "POST", body: { import_date: input.trim(), overwrite: false } });
+  toast(`已补算 ${d.updated || 0} 人` + (d.unrecognized ? `，${d.unrecognized} 人年级无法推算` : ""), "ok", 4200);
+  refreshStudentsPage();
+}
 const addStudent = withBusy($("st-add"), async () => {
+  const gy = ($("st-grad-year").value || "").trim();
   const body = {
     grade: $("st-grade").value, class_no: +$("st-class").value,
     name: $("st-name").value.trim(), gender: $("st-gender").value,
   };
+  if (gy) body.grad_year = +gy;
   if (!body.name) return toast("请填写姓名", "err");
   await api("/api/students", {method: "POST", body});
   toast(`已添加：${body.name}`, "ok");
   $("st-name").value = "";
+  $("st-grad-year").value = "";
   refreshStudentsPage();
 });
 $("st-add").onclick = addStudent;
+$("st-backfill-grad").onclick = backfillStudentGrad;
 $("st-batch-toggle").onclick = () =>
   $("st-batch-box").style.display = $("st-batch-box").style.display === "none" ? "" : "none";
 const addBatch = withBusy($("st-batch-add"), async () => {
@@ -3333,12 +3396,15 @@ const addBatch = withBusy($("st-batch-add"), async () => {
   refreshStudentsPage();
 });
 $("st-batch-add").onclick = addBatch;
-$("st-filter-grade").onchange = $("st-filter-class").onchange = $("st-filter-reg").onchange = refreshStudentsPage;
+$("st-filter-grade").onchange = $("st-filter-class").onchange = $("st-filter-reg").onchange =
+  $("st-filter-grad-status").onchange = $("st-filter-grad-year").onchange = refreshStudentsPage;
 $("st-export-list").onclick = () => {
   if (!ST_LIST.length) return toast("当前列表是空的", "err");
   const q = v => /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
-  const lines = ["年级,班级,姓名,性别,报名项目"].concat(ST_LIST.map(s => [
+  const lines = ["年级,班级,姓名,性别,导入时间,毕业届别,学籍状态,报名项目"].concat(ST_LIST.map(s => [
     s.grade, s.class_name, s.name, s.gender || "",
+    s.imported_at || "", s.grad_label || "",
+    s.grad_year ? (s.graduated ? "已毕业" : "在读") : "",
     (s.events || []).map(id => ST_EV_NAMES.get(id) || id).join("、"),
   ].map(x => q(String(x))).join(",")));
   const tag = {"": "全部学生", yes: "已报名学生", no: "未报名学生"}[$("st-filter-reg").value] || "学生";
@@ -4429,6 +4495,7 @@ $("rp-csv-results").after(fmtBtn);
 
 /* ================= 设置 ================= */
 async function refreshSettingsPage() {
+  refreshArchives();
   const d = await api("/api/settings");
   const s = d.settings;
   $("se-school").value = s.school_name || "";
@@ -5220,6 +5287,8 @@ function applyBranding() {
   set("brand-school", school || "校运会成绩管理");
   set("start-school", school);
   set("bd-title", `${school ? school + " · " : ""}校运会 · 实时赛况`);
+  set("tb-arc-name", META.archive_name || school || "默认存档");
+  set("se-path-hint", `当前存档备份保存在 data/archives/${META.archive_id || "default"}/backups/；全局日志保存在 data/logs/。`);
 }
 
 /** 首次设置：必须填学校名称、至少选一个年级，完成前关不掉。 */
@@ -6410,6 +6479,135 @@ document.addEventListener("click", function (e) {
     else if (e.key === "?") { e.preventDefault(); showKeys(); }
   });
 
+})();
+</script>
+
+<!-- ============ 多存档切换与管理弹窗 ============ -->
+<div class="mask" id="arc-mask" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:9999;align-items:center;justify-content:center;padding:16px;">
+  <div class="card" style="width:min(680px,96vw);max-height:84vh;overflow:auto;margin:0;box-shadow:0 20px 60px rgba(15,23,42,.28);">
+    <h2 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span>📁 学校存档管理</span>
+      <span class="tag">多校区 / 测试隔离</span>
+      <span style="flex:1;"></span>
+      <button class="btn small" id="arc-modal-clone">复制当前存档</button>
+      <button class="btn primary small" id="arc-modal-new">+ 新建空白存档</button>
+      <button class="btn small" id="arc-modal-close">关闭</button>
+    </h2>
+    <div class="hint" style="margin:6px 0 12px;">
+      点击「切换」即时加载对应学校数据；测试新功能前可先「复制当前存档」避免污染正式库。
+    </div>
+    <div id="arc-modal-list"></div>
+  </div>
+</div>
+<script>
+(function(){
+  const escA = v => String(v == null ? "" : v).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  const fmtSize = b => !b ? "未生成" : b < 1024 ? `${b} B` : `${(b/1024).toFixed(1)} KB`;
+
+  function renderArchiveRows(box, list) {
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = `<div class="hint">暂无存档</div>`;
+      return;
+    }
+    box.innerHTML = list.map(a => `
+      <div class="backup-item" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border:1px solid ${a.active ? 'var(--primary,#2563eb)' : 'var(--line,#e2e8f0)'};border-radius:10px;margin-bottom:8px;background:${a.active ? 'rgba(37,99,235,.06)' : 'transparent'};">
+        <div style="flex:1;min-width:200px;">
+          <div style="font-weight:700;font-size:14px;">
+            ${a.active ? '● ' : ''}${escA(a.name)}
+            ${a.active ? `<span class="badge ok" style="margin-left:6px;font-size:11px;">当前使用</span>` : ''}
+          </div>
+          <div class="hint" style="margin-top:3px;">
+            项目 ${a.events} · 学生 ${a.students} · 成绩 ${a.results} · ${fmtSize(a.size_bytes)} · <code>${escA(a.rel_path)}</code>
+            ${a.note ? ` · ${escA(a.note)}` : ''}
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          ${a.active ? '' : `<button class="btn primary small arc-act-switch" data-id="${escA(a.id)}">切换</button>`}
+          <button class="btn small arc-act-rename" data-id="${escA(a.id)}" data-name="${escA(a.name)}" data-note="${escA(a.note || '')}">重命名</button>
+          ${a.active ? '' : `<button class="btn small danger arc-act-del" data-id="${escA(a.id)}" data-name="${escA(a.name)}">删除</button>`}
+        </div>
+      </div>`).join("");
+
+    box.querySelectorAll(".arc-act-switch").forEach(btn => btn.onclick = async () => {
+      try {
+        await api("/api/archives/switch", { method: "POST", body: { id: btn.dataset.id } });
+        toast("已切换存档", "ok");
+        closeArcModal();
+        await reloadAfterArchiveChange();
+      } catch (e) { toast(e.message || "切换失败", "err"); }
+    });
+    box.querySelectorAll(".arc-act-rename").forEach(btn => btn.onclick = async () => {
+      const name = prompt("修改存档名称：", btn.dataset.name);
+      if (name === null || !name.trim()) return;
+      try {
+        await api("/api/archives/rename", { method: "POST", body: { id: btn.dataset.id, name: name.trim(), note: btn.dataset.note } });
+        toast("存档已重命名", "ok");
+        await loadMeta();
+        await window.refreshArchives();
+      } catch (e) { toast(e.message || "重命名失败", "err"); }
+    });
+    box.querySelectorAll(".arc-act-del").forEach(btn => btn.onclick = async () => {
+      if (!confirm(`确认将存档「${btn.dataset.name}」移入回收站（data/archives_trash/）吗？`)) return;
+      try {
+        await api("/api/archives/delete", { method: "POST", body: { id: btn.dataset.id } });
+        toast("存档已移入回收站", "ok");
+        await window.refreshArchives();
+      } catch (e) { toast(e.message || "删除失败", "err"); }
+    });
+  }
+
+  async function reloadAfterArchiveChange() {
+    await loadMeta();
+    await window.refreshArchives();
+    if (typeof refreshUndo === "function") refreshUndo();
+    if (typeof CUR_PAGE !== "undefined" && typeof goPage === "function") goPage(CUR_PAGE);
+  }
+
+  window.refreshArchives = async function() {
+    try {
+      const d = await api("/api/archives", { nocache: true });
+      const list = d.archives || [];
+      renderArchiveRows($("se-arc-list"), list);
+      renderArchiveRows($("arc-modal-list"), list);
+    } catch (e) {}
+  };
+
+  async function createNewArchive(cloneCurrent) {
+    const label = cloneCurrent ? "复制当前存档（测试用）" : "新建空白存档";
+    const def = cloneCurrent ? `${(META && META.archive_name) || "当前存档"}_测试副本` : "";
+    const name = prompt(`${label}，请输入存档名称（如：南校区、2027测试）：`, def);
+    if (name === null || !name.trim()) return;
+    const body = { name: name.trim(), switch: true };
+    if (cloneCurrent && META && META.archive_id) body.clone_from = META.archive_id;
+    try {
+      await api("/api/archives/create", { method: "POST", body });
+      toast(cloneCurrent ? "已复制并切换到新存档" : "已新建并切换到空白存档", "ok");
+      closeArcModal();
+      await reloadAfterArchiveChange();
+    } catch (e) { toast(e.message || "创建失败", "err"); }
+  }
+
+  function openArcModal() {
+    const m = $("arc-mask");
+    if (!m) return;
+    m.style.display = "flex";
+    window.refreshArchives();
+  }
+  function closeArcModal() {
+    const m = $("arc-mask");
+    if (m) m.style.display = "none";
+  }
+
+  const bind = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
+  bind("tb-arc-btn", openArcModal);
+  bind("arc-modal-close", closeArcModal);
+  bind("arc-modal-new", () => createNewArchive(false));
+  bind("arc-modal-clone", () => createNewArchive(true));
+  bind("se-arc-new", () => createNewArchive(false));
+  bind("se-arc-clone", () => createNewArchive(true));
+  const mask = $("arc-mask");
+  if (mask) mask.addEventListener("click", e => { if (e.target === mask) closeArcModal(); });
 })();
 </script>
 </body>

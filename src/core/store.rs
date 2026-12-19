@@ -261,6 +261,8 @@ pub fn student_to_json(s: &Student) -> Json {
     o.set("class_no", Json::Int(s.class_no));
     o.set("name", Json::s(s.name.clone()));
     o.set("gender", Json::s(s.gender.clone()));
+    o.set("imported_at", Json::s(s.imported_at.clone()));
+    o.set("grad_year", s.grad_year.map(Json::Int).unwrap_or(Json::Null));
     o
 }
 
@@ -271,6 +273,8 @@ pub fn student_from_json(j: &Json) -> Option<Student> {
         class_no: j.get_i64("class_no")?,
         name: j.get_str("name")?.to_string(),
         gender: j.get_str("gender").unwrap_or_default().to_string(),
+        imported_at: j.get_str("imported_at").unwrap_or_default().to_string(),
+        grad_year: j.get("grad_year").and_then(|v| v.as_i64()),
     })
 }
 
@@ -321,6 +325,8 @@ pub fn export_all_json(d: &Data) -> Json {
 
 pub struct Store {
     pub db_path: PathBuf,
+    /// 当前生效的落盘路径（多存档热切换时动态更新；默认与 db_path 一致）。
+    pub active_db_path: Mutex<PathBuf>,
     pub data: Mutex<Data>,
 }
 
@@ -329,25 +335,32 @@ pub const DATA_FILE_NAME: &str = "sports_meet.json";
 
 impl Store {
     pub fn load(dir: &std::path::Path) -> Store {
+        let p = dir.join(DATA_FILE_NAME);
         Store {
-            db_path: dir.join(DATA_FILE_NAME),
+            db_path: p.clone(),
+            active_db_path: Mutex::new(p),
             data: Mutex::new(Data::default()),
         }
     }
 
-    /// 从磁盘载入数据。文件不存在 → 空库 + 预置项目；
-    /// 文件损坏 → 先把坏文件另存留底（不覆盖），再以空库启动。
-    pub fn load_from_disk(&mut self, dir: &std::path::Path) {
+    pub fn current_db_path(&self) -> PathBuf {
+        self.active_db_path.lock_recover().clone()
+    }
+
+    pub fn set_active_db_path(&self, path: PathBuf) {
+        *self.active_db_path.lock_recover() = path;
+    }
+
+    /// 从任意目录读取 Data（文件不存在 → 空库 + 预置项目；损坏 → 另存留底 + 空库）。
+    pub fn read_data_from_dir(dir: &std::path::Path) -> Data {
         let db_path = dir.join(DATA_FILE_NAME);
-        self.db_path = db_path.clone();
         let bytes = match fs::read(&db_path) {
             Ok(b) => b,
             Err(_) => {
                 crate::log_info!("store", "数据文件不存在，以空库启动");
                 let mut d = Data::default();
                 seed_events(&mut d);
-                *self.data.lock_recover() = d;
-                return;
+                return d;
             }
         };
         // 兼容带 BOM 的文件（记事本另存时常见）
@@ -363,7 +376,7 @@ impl Store {
                     d.students.len(),
                     d.results.len()
                 );
-                *self.data.lock_recover() = d;
+                d
             }
             None => {
                 // 坏文件留底：否则下一次保存会把它覆盖，老师就再也找不回来了
@@ -379,30 +392,41 @@ impl Store {
                 }
                 let mut d = Data::default();
                 seed_events(&mut d);
-                *self.data.lock_recover() = d;
+                d
             }
         }
     }
 
+    /// 从磁盘载入数据。文件不存在 → 空库 + 预置项目；
+    /// 文件损坏 → 先把坏文件另存留底（不覆盖），再以空库启动。
+    pub fn load_from_disk(&mut self, dir: &std::path::Path) {
+        let db_path = dir.join(DATA_FILE_NAME);
+        self.db_path = db_path.clone();
+        self.set_active_db_path(db_path);
+        let d = Self::read_data_from_dir(dir);
+        *self.data.lock_recover() = d;
+    }
+
     /// 原子落盘：先写临时文件、fsync，再改名。
     pub fn save(&self, d: &Data) -> Result<(), String> {
-        if let Some(parent) = self.db_path.parent() {
+        let target = self.current_db_path();
+        if let Some(parent) = target.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let body = d.to_json().to_string_pretty();
-        let tmp = self.db_path.with_extension("tmp");
+        let tmp = target.with_extension("tmp");
         let write = || -> std::io::Result<()> {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(body.as_bytes())?;
             f.flush()?;
             f.sync_all()?;
             drop(f);
-            fs::rename(&tmp, &self.db_path)?;
+            fs::rename(&tmp, &target)?;
             Ok(())
         };
         write().map_err(|e| {
             let msg = format!("写入数据失败：{}", e);
-            crate::log_error!("store", "{}（目标 {}）", msg, self.db_path.display());
+            crate::log_error!("store", "{}（目标 {}）", msg, target.display());
             msg
         })
     }
@@ -478,6 +502,16 @@ pub fn seed_events(d: &mut Data) {
 // ---------------------------------------------------------------------------
 // 时间工具（本地时间，UTC+8）
 // ---------------------------------------------------------------------------
+
+pub fn now_year_month() -> (i64, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + 8 * 3600;
+    let (y, m, _d) = civil_from_days(secs / 86400);
+    (y, m)
+}
 
 pub fn now_string() -> String {
     let secs = std::time::SystemTime::now()

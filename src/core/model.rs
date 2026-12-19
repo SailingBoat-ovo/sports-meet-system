@@ -129,11 +129,25 @@ pub struct Student {
     pub class_no: i64,
     pub name: String,
     pub gender: String, // 男 / 女 / 空（未知）
+    /// 导入/建档时间（本地时间，如 "2026-12-19 21:00:00"）
+    pub imported_at: String,
+    /// 预计毕业年份（按导入时间与学段自动推算，如 2029 表示 2029届 / 2029年6月毕业）
+    pub grad_year: Option<i64>,
 }
 
 impl Student {
     pub fn class_name(&self) -> String {
         format!("{}{}班", self.grade, self.class_no)
+    }
+
+    pub fn grad_label(&self) -> String {
+        crate::core::grade::grad_label(self.grad_year)
+    }
+
+    pub fn is_graduated_at(&self, year: i64, month: u32) -> bool {
+        self.grad_year
+            .map(|gy| crate::core::grade::is_graduated(gy, year, month))
+            .unwrap_or(false)
     }
 }
 
